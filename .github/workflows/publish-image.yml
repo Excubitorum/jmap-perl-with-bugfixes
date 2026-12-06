@@ -95,10 +95,9 @@ jobs:
           if [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
             tags="$tags -t $image:latest"
           fi
+          # No --annotation: docker build pushes Docker media types, and a
+          # Docker manifest list cannot carry annotations.  The labels in
+          # each image say the same.
           # shellcheck disable=SC2086
-          docker buildx imagetools create $tags \
-            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --annotation "index:org.opencontainers.image.description=JMAP Proxy implemented in Perl" \
-            "$image:$short-amd64" "$image:$short-arm64"
+          docker buildx imagetools create $tags "$image:$short-amd64" "$image:$short-arm64"
           docker buildx imagetools inspect "$image:$short"
