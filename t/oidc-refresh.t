@@ -63,6 +63,7 @@ if (!$pid) {
   $ENV{JMAP_MGMT_HOST}    = '127.0.0.1';
   $ENV{BASEURL}           = $base;
   $ENV{JMAP_MGMT_TOKEN}   = 'm' x 32;
+  $ENV{JMAP_SECRET_KEY}   = 'ab' x 32;   # the proxy starts only with a credential key
   $ENV{JMAP_OIDC_CLIENTS} = encode_json({ 'bulwark-webmail' => [$redirect], 'other-client' => ['https://other.example/cb'] });
   open STDOUT, '>', "$dir/proxy.out";
   open STDERR, '>', "$dir/proxy.log";
