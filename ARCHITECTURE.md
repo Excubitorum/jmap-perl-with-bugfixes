@@ -217,8 +217,15 @@ Discovery order for an address at `/discover`:
    - `protocols.jmap.url` gives a passthrough signup;
    - `oauth-public.issuer` gives RFC 8414 OAuth;
    - otherwise its IMAP/SMTP settings pre-fill the form.
-4. Mozilla autoconfig: pre-fills the form.
+4. Mozilla autoconfig: pre-fills the form, CalDAV/CardDAV too from its
+   `<calendar>` / `<addressBook>` blocks if present.
 5. A plain password form, with SRV lookup in the worker.
+
+CalDAV/CardDAV URLs still missing are then looked up by the `signup` worker
+command (`JMAP::DavDiscovery`, RFC 6764): SRV + TXT `path` on the mail domain,
+else the well-known URI on the mail domain and then on the IMAP host, kept only
+if that login finds a principal and home set there. Once the user has seen the
+confirmation form (`davChecked`), an empty DAV field stays empty.
 
 The proxy is also an OpenID Connect provider (`/oauth/*`, `JMAP::OAuth::OIDC`)
 for clients that sign in to it.
