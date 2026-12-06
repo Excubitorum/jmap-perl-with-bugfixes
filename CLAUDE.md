@@ -200,7 +200,9 @@ but a different `backendAccountId` (validated against the upstream session's `ac
 
 - `accounts.sqlite3` — global: which accounts exist, type, tokens, auth, pool grouping (`poolid`),
   and `cred_fingerprint` (schema v2) identifying the upstream login for passthrough accounts
-  (NULL for everything else).
+  (NULL for everything else). `refresh_tokens` (schema v5) holds the OpenID provider's refresh
+  tokens by hash, each bound to its client and access token; anything that deletes a token
+  must delete the refresh token naming it, or a revoked session comes back by refreshing.
 - one `<accountid>.sqlite3` per account — all synced mail/calendar/contact state plus
   the `iserver` table (backend connection config, including auto-detected `imapSep`).
   Passthrough accounts instead keep a single `jserver` row (upstream credentials,

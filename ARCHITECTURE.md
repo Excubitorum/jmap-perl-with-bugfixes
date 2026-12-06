@@ -228,7 +228,14 @@ if that login finds a principal and home set there. Once the user has seen the
 confirmation form (`davChecked`), an empty DAV field stays empty.
 
 The proxy is also an OpenID Connect provider (`/oauth/*`, `JMAP::OAuth::OIDC`)
-for clients that sign in to it.
+for clients that sign in to it. A code exchange at `/oauth/token` gives an
+access token (a row of `tokens`) and a refresh token (`refresh_tokens`, stored
+as its hash): `grant_type=refresh_token` hands out that access token again
+while it lives, else a new one, never rotates the refresh token, and only for
+the client it was issued to. Revoking a session (`delete_token`,
+`delete_tokens`) revokes its refresh token too; both idle out after
+`JMAP_TOKEN_IDLE_DAYS`. Bulwark's webmail restores an OAuth account after a
+reload only by refreshing (`t/oidc-refresh.t`).
 
 ## Lifecycle
 

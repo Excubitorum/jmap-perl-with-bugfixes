@@ -1094,7 +1094,17 @@ sub run_backend_worker {
   }
 }
 
-my $ACCOUNTS_SCHEMA_VERSION = 4;
+my $ACCOUNTS_SCHEMA_VERSION = 5;
+
+# OAuth refresh tokens the proxy's OpenID provider issued (/oauth/token),
+# stored as their SHA-256, never in clear: each names the client it was
+# issued to and the access token (a row of tokens) it hands out again while
+# that one lives.
+sub _create_refresh_table {
+  my ($dbh) = @_;
+  $dbh->do("CREATE TABLE refresh_tokens (hash TEXT PRIMARY KEY, accountid TEXT NOT NULL, client_id TEXT NOT NULL, access_token TEXT, created INTEGER NOT NULL, last_used INTEGER)")
+    or die $dbh->errstr;
+}
 
 sub _create_push_table {
   my ($dbh) = @_;
@@ -1131,6 +1141,7 @@ sub _migrate_accounts_db {
       $dbh->do("CREATE TABLE accounts (email TEXT PRIMARY KEY, accountid TEXT, type TEXT, poolid TEXT, needs_backfill INTEGER NOT NULL DEFAULT 1, cred_fingerprint TEXT, nextsend INTEGER)");
       $dbh->do("CREATE TABLE tokens (token TEXT PRIMARY KEY, accountid TEXT NOT NULL, last_used INTEGER, last_ip TEXT)");
       _create_push_table($dbh);
+      _create_refresh_table($dbh);
       $dbh->do("PRAGMA user_version = $ACCOUNTS_SCHEMA_VERSION");
       $dbh->commit;
     };
@@ -1176,6 +1187,14 @@ sub _migrate_accounts_db {
     if ($@) { $dbh->rollback; die "migration to v4 failed: $@" }
     warn "accounts.sqlite3: migrated to schema version 4\n";
     $v = 4;
+  }
+  if ($v < 5) {
+    # refresh_tokens: grant_type=refresh_token at /oauth/token (RFC 6749 S6)
+    $dbh->begin_work;
+    eval { _create_refresh_table($dbh); $dbh->do('PRAGMA user_version = 5'); $dbh->commit };
+    if ($@) { $dbh->rollback; die "migration to v5 failed: $@" }
+    warn "accounts.sqlite3: migrated to schema version 5\n";
+    $v = 5;
   }
 }
 
@@ -1320,7 +1339,51 @@ sub run_accounts_worker {
         my $ts = $args->{last_used} || time();
         $dbh->do("INSERT OR REPLACE INTO tokens (token, accountid, last_used, last_ip) VALUES (?, ?, ?, ?)",
           {}, $token, $aid, $ts, $ip);
+        # /oauth/token issues a refresh token with it (its hash comes here)
+        $dbh->do("INSERT INTO refresh_tokens (hash, accountid, client_id, access_token, created, last_used) VALUES (?, ?, ?, ?, ?, ?)",
+          {}, $args->{refresh_hash}, $aid, $args->{client_id}, $token, $ts, $ts)
+          if defined $args->{refresh_hash};
         return ['create_token', { token => $token, accountid => $aid }];
+      }
+
+      if ($cmd eq 'refresh_token') {
+        # grant_type=refresh_token (RFC 6749 S6): the refresh token, found by
+        # its hash, must have been issued to this client.  It hands out its
+        # access token again while that one lives, else $args->{token}
+        # becomes its access token.  Unused (it and its access token) for
+        # JMAP_TOKEN_IDLE_DAYS, it is gone, as an access token is.
+        my $row = $dbh->selectrow_hashref(
+          "SELECT r.accountid, r.client_id, r.access_token, r.last_used, a.email,
+                  t.token AS live, t.last_used AS token_used
+           FROM refresh_tokens r
+           JOIN accounts a ON a.accountid = r.accountid
+           LEFT JOIN tokens t ON t.token = r.access_token
+           WHERE r.hash = ?", {}, $args->{hash});
+        return ['refresh_token', undef]
+          unless $row && $row->{client_id} eq ($args->{client_id} // '');
+        my $idle = ($ENV{JMAP_TOKEN_IDLE_DAYS} // 90) * 86400;
+        my $now = time();
+        my $stale = sub { my ($t) = @_; $idle > 0 && defined $t && $t < $now - $idle };
+        my $live = $row->{live} && !$stale->($row->{token_used}) ? $row->{live} : undef;
+        if (!$live && $stale->($row->{last_used})) {
+          $dbh->do("DELETE FROM refresh_tokens WHERE hash = ?", {}, $args->{hash});
+          $dbh->do("DELETE FROM tokens WHERE token = ?", {}, $row->{live}) if $row->{live};
+          return ['refresh_token', undef];
+        }
+        my $ts = $args->{last_used} || $now;
+        if ($live) {
+          $dbh->do("UPDATE tokens SET last_used = ?, last_ip = ? WHERE token = ?", {}, $ts, $args->{last_ip}, $live);
+        }
+        else {
+          # its access token idled out (or was never kept): a new one
+          $dbh->do("DELETE FROM tokens WHERE token = ?", {}, $row->{live}) if $row->{live};
+          $live = $args->{token};
+          $dbh->do("INSERT INTO tokens (token, accountid, last_used, last_ip) VALUES (?, ?, ?, ?)",
+            {}, $live, $row->{accountid}, $ts, $args->{last_ip});
+        }
+        $dbh->do("UPDATE refresh_tokens SET access_token = ?, last_used = ? WHERE hash = ?",
+          {}, $live, $ts, $args->{hash});
+        return ['refresh_token', { accountid => $row->{accountid}, access_token => $live, email => $row->{email} }];
       }
 
       if ($cmd eq 'resolve_token') {
@@ -1366,6 +1429,8 @@ sub run_accounts_worker {
       if ($cmd eq 'delete_token') {
         my $token = $args->{token};
         $dbh->do("DELETE FROM tokens WHERE token = ?", {}, $token);
+        # and the refresh token that would hand out a new one
+        $dbh->do("DELETE FROM refresh_tokens WHERE access_token = ?", {}, $token);
         # RFC 8620 S7.2: revoking the credentials destroys their subscriptions
         $dbh->do("DELETE FROM push_subscriptions WHERE credential = ?", {}, _push_credential_for_token($token));
         return ['delete_token', { ok => 1 }];
@@ -1386,6 +1451,11 @@ sub run_accounts_worker {
           "DELETE FROM tokens
            WHERE accountid IN (SELECT accountid FROM accounts WHERE poolid = ?)
              AND token != ?",
+          {}, $poolid, $keep);
+        $dbh->do(
+          "DELETE FROM refresh_tokens
+           WHERE accountid IN (SELECT accountid FROM accounts WHERE poolid = ?)
+             AND (access_token IS NULL OR access_token != ?)",
           {}, $poolid, $keep);
         $dbh->do("DELETE FROM push_subscriptions WHERE credential = ?", {}, _push_credential_for_token($_))
           for @{$tokens || []};
@@ -1623,6 +1693,7 @@ sub run_accounts_worker {
         }
         # Delete tokens that now point to a non-existent account
         $dbh->do("DELETE FROM tokens WHERE accountid NOT IN (SELECT accountid FROM accounts)");
+        $dbh->do("DELETE FROM refresh_tokens WHERE accountid NOT IN (SELECT accountid FROM accounts)");
         $dbh->do("DELETE FROM push_subscriptions WHERE accountid NOT IN (SELECT accountid FROM accounts)");
         unlink "$datadir/$aid.sqlite3";
         unlink "$datadir/$aid.lock";
@@ -1703,7 +1774,7 @@ my $POOL_TTL = 30;
 # bookkeeping ones)
 my %POOL_KEEPS = map { $_ => 1 } qw(get_pool resolve_token auth push_list push_targets
   push_accounts list_tokens list_accounts get_account verify_credentials ping find_account
-  create_token touch_tokens set_nextsend get_nextsends set_needs_backfill get_needs_backfill
+  create_token refresh_token touch_tokens set_nextsend get_nextsends set_needs_backfill get_needs_backfill
   clear_backfill push_set push_delete);
 # Commands (to any worker) that can end a credential's validity: a token
 # deleted, an account deleted or moved, a password changed.  They empty the
@@ -1884,7 +1955,8 @@ sub do_wellknown {
       token_endpoint                        => "$BASEURL/oauth/token",
       userinfo_endpoint                     => "$BASEURL/oauth/userinfo",
       jwks_uri                              => "$BASEURL/oauth/jwks",
-      scopes_supported                      => ['openid', 'email', 'profile'],
+      # every code exchange issues a refresh token, offline_access or not
+      scopes_supported                      => ['openid', 'email', 'profile', 'offline_access'],
       response_types_supported              => ['code'],
       grant_types_supported                 => ['authorization_code', 'refresh_token'],
       subject_types_supported               => ['public'],
@@ -4686,28 +4758,68 @@ sub _pkce_s256 {
   return MIME::Base64::encode_base64url(Digest::SHA::sha256($verifier));
 }
 
-# POST /oauth/token — exchange code for access_token + id_token
+# A token endpoint answer, success or error (RFC 6749 S5.1, S5.2): JSON,
+# never cached.
+sub _oauth_respond {
+  my ($req, $status, $msg, $data) = @_;
+  $req->respond([$status, $msg,
+    { 'Content-Type' => 'application/json', 'Cache-Control' => 'no-store', 'Pragma' => 'no-cache' },
+    encode_json($data)]);
+}
+
+# A refresh token as stored: its hash, never the token
+sub _refresh_hash { return Digest::SHA::sha256_hex('refresh:' . $_[0]) }
+
+# What a code exchange and a refresh both answer: the access token, the
+# refresh token that renews it, and an id_token for the account.
+sub _oauth_tokens {
+  my ($req, %t) = @_;
+  $auth_cache{"bearer:$t{access_token}"} = [$t{accountid}, time() + $AUTH_CACHE_TTL];
+  my $id_token = JMAP::OAuth::OIDC->id_token(
+    aid       => $t{accountid},
+    email     => $t{email},
+    baseurl   => $BASEURL,
+    client_id => $t{client_id},
+    nonce     => $t{nonce},
+    key       => _oidc_rsa_key(),
+  );
+  _oauth_respond($req, 200, 'OK', {
+    access_token  => $t{access_token},
+    token_type    => 'Bearer',
+    expires_in    => 3600 * 24 * 90,
+    refresh_token => $t{refresh_token},
+    id_token      => $id_token,
+  });
+}
+
+# POST /oauth/token: a code exchanged (authorization_code) or a refresh
+# token used (refresh_token) for an access token, a refresh token and an
+# id_token.  The clients are public, so a client_secret sent along is never
+# read.  Every code exchange issues a refresh token: a webmail such as
+# Bulwark brings an account back after a reload only with one, and without
+# it the account was gone at the next reload ("Failed to restore account").
 sub do_oidc_token {
   my ($httpd, $req) = @_;
   return $req->respond([405, 'method not allowed', {}, ''])
     unless lc $req->method eq 'post';
 
   my $grant_type   = $req->parm('grant_type')   // '';
-  my $code         = $req->parm('code')         // '';
-  my $redirect_uri = $req->parm('redirect_uri') // '';
   my $client_id    = $req->parm('client_id')    // '';
-  my $verifier     = $req->parm('code_verifier') // '';
   return $req->respond([404, 'not found', {}, '']) unless %OIDC_CLIENTS;
 
-  unless ($grant_type eq 'authorization_code' && $code) {
-    return $req->respond([400, 'bad request', {},
-      encode_json({ error => 'invalid_request' })]);
-  }
+  return _oidc_refresh($httpd, $req, $client_id) if $grant_type eq 'refresh_token';
+  return _oauth_respond($req, 400, 'bad request', { error => 'unsupported_grant_type' })
+    unless $grant_type eq 'authorization_code';
+
+  my $code         = $req->parm('code')         // '';
+  my $redirect_uri = $req->parm('redirect_uri') // '';
+  my $verifier     = $req->parm('code_verifier') // '';
+  return _oauth_respond($req, 400, 'bad request', { error => 'invalid_request' })
+    unless length $code;
 
   my $entry = delete $oidc_codes{$code};
   unless ($entry && $entry->{exp} > time()) {
-    return $req->respond([400, 'bad request', {},
-      encode_json({ error => 'invalid_grant' })]);
+    return _oauth_respond($req, 400, 'bad request', { error => 'invalid_grant' });
   }
   # RFC 6749 S4.1.3 and RFC 7636 S4.6: the same client, the same
   # redirect_uri, and the verifier of the challenge the code was issued for
@@ -4716,37 +4828,60 @@ sub do_oidc_token {
         && defined $entry->{code_challenge}
         && _pkce_s256($verifier) eq $entry->{code_challenge};
   unless ($ok) {
-    return $req->respond([400, 'bad request', {},
-      encode_json({ error => 'invalid_grant' })]);
+    return _oauth_respond($req, 400, 'bad request', { error => 'invalid_grant' });
   }
 
   $httpd->stop_request();
-  # Create a real Bearer token for this account
+  # A real Bearer token for this account, and the refresh token that renews it
   my $token = _generate_token();
+  my $refresh = _generate_token();
   send_backend_request('__accounts__', 'create_token',
     { token => $token, accountid => $entry->{accountid},
+      refresh_hash => _refresh_hash($refresh), client_id => $entry->{client_id},
       last_ip => _client_ip($req), last_used => time() },
     sub {
-      $auth_cache{"bearer:$token"} = [$entry->{accountid}, time() + $AUTH_CACHE_TTL];
-
-      my $id_token = JMAP::OAuth::OIDC->id_token(
-        aid     => $entry->{accountid},
-        email   => $entry->{email},
-        baseurl => $BASEURL,
-        client_id => $entry->{client_id},
-        nonce   => $entry->{nonce},
-        key     => _oidc_rsa_key(),
-      );
-
-      my $body = encode_json({
+      _oauth_tokens($req,
+        accountid     => $entry->{accountid},
+        email         => $entry->{email},
+        client_id     => $entry->{client_id},
+        nonce         => $entry->{nonce},
         access_token  => $token,
-        token_type    => 'Bearer',
-        expires_in    => 3600 * 24 * 90,
-        id_token      => $id_token,
-      });
-      $req->respond({ content => ['application/json', $body] });
+        refresh_token => $refresh);
     },
-    sub { $req->respond([500, 'error', {}, encode_json({ error => 'server_error' })]) }
+    sub { _oauth_respond($req, 500, 'error', { error => 'server_error' }) }
+  );
+}
+
+# grant_type=refresh_token (RFC 6749 S6).  The refresh token is not rotated
+# but returned as it was (two tabs renewing at once must not sign each other
+# out), and the access token is the one it was issued with while that one
+# lives.  Only the client it was issued to may use it, and that client must
+# name itself: a public client cannot authenticate (OAuth 2.1 S4.3.1).  The
+# id_token has no nonce (OpenID Connect Core S12.2).
+sub _oidc_refresh {
+  my ($httpd, $req, $client_id) = @_;
+  my $refresh = $req->parm('refresh_token') // '';
+  return _oauth_respond($req, 400, 'bad request', { error => 'invalid_request' })
+    unless length $refresh && length $client_id;
+  return _oauth_respond($req, 400, 'bad request', { error => 'invalid_client' })
+    unless $OIDC_CLIENTS{$client_id};
+
+  $httpd->stop_request();
+  send_backend_request('__accounts__', 'refresh_token',
+    { hash => _refresh_hash($refresh), client_id => $client_id, token => _generate_token(),
+      last_ip => _client_ip($req), last_used => time() },
+    sub {
+      my $r = shift;
+      return _oauth_respond($req, 400, 'bad request', { error => 'invalid_grant' })
+        unless $r && $r->{accountid};
+      _oauth_tokens($req,
+        accountid     => $r->{accountid},
+        email         => $r->{email},
+        client_id     => $client_id,
+        access_token  => $r->{access_token},
+        refresh_token => $refresh);
+    },
+    sub { _oauth_respond($req, 500, 'error', { error => 'server_error' }) }
   );
 }
 
