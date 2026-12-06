@@ -240,29 +240,18 @@ sub _match {
     return 0 unless $storage->{textsearch}{$condition->{text}}{$item->{msgid}};
   }
 
-  if ($condition->{from}) {
-    $storage->{fromsearch}{$condition->{from}} ||= $Self->{db}->imap_search('from', $condition->{from});
-    return 0 unless $storage->{fromsearch}{$condition->{from}}{$item->{msgid}};
-  }
-
-  if ($condition->{to}) {
-    $storage->{tosearch}{$condition->{to}} ||= $Self->{db}->imap_search('to', $condition->{to});
-    return 0 unless $storage->{tosearch}{$condition->{to}}{$item->{msgid}};
-  }
-
-  if ($condition->{cc}) {
-    $storage->{ccsearch}{$condition->{cc}} ||= $Self->{db}->imap_search('cc', $condition->{cc});
-    return 0 unless $storage->{ccsearch}{$condition->{cc}}{$item->{msgid}};
-  }
-
-  if ($condition->{bcc}) {
-    $storage->{bccsearch}{$condition->{bcc}} ||= $Self->{db}->imap_search('bcc', $condition->{bcc});
-    return 0 unless $storage->{bccsearch}{$condition->{bcc}}{$item->{msgid}};
-  }
-
-  if ($condition->{subject}) {
-    $storage->{subjectsearch}{$condition->{subject}} ||= $Self->{db}->imap_search('subject', $condition->{subject});
-    return 0 unless $storage->{subjectsearch}{$condition->{subject}}{$item->{msgid}};
+  # From, To, Cc, Bcc and Subject are in the message's row: answered from it,
+  # never by a SEARCH in every folder (which, on a server without a full-text
+  # index, read all 8,000 messages of an account for 85 s).
+  for my $field (qw(from to cc bcc subject)) {
+    next unless $condition->{$field};
+    my $value = $condition->{$field};
+    return 0 if ref $value;
+    my $needles = $storage->{needles}{$value} //= [ _search_needles($value) ];
+    my $text = _header_text($item, $field);
+    for my $needle (@$needles) {
+      return 0 if index($text, $needle) < 0;
+    }
   }
 
   if ($condition->{body}) {
@@ -281,6 +270,53 @@ sub _match {
   return 1;
 }
 
+# What a header condition's value must find, case-folded (RFC 8621 S4.4.1):
+# text in matching single or double quotes is one phrase, backslash escaping
+# inside it; outside quotes white space divides tokens that must all be
+# present.  Each is looked for as a substring, so a token ending in "*" (a
+# prefix, as clients write it for Stalwart) is the token without it.  A value
+# with nothing left is looked for as written.
+sub _search_needles {
+  my ($value) = @_;
+  my @needles;
+  while ($value =~ /\G\s*(?:(["'])((?:\\.|(?!\1)[^\\])*)\1|(\S+))/gcs) {
+    if (defined $2) {
+      (my $phrase = $2) =~ s/\\(.)/$1/gs;
+      push @needles, $phrase if $phrase =~ /\S/;
+    }
+    else {
+      (my $token = $3) =~ s/\*+\z//;
+      push @needles, $token if length $token;
+    }
+  }
+  if (!@needles) {
+    (my $trimmed = $value) =~ s/\A\s+|\s+\z//g;
+    push @needles, $trimmed if length $trimmed;
+  }
+  return map { CORE::fc($_) } @needles;
+}
+
+# A message row's header field as case-folded text: the decoded subject, or
+# each address's name and email.  Worked out once per row and field.
+sub _header_text {
+  my ($item, $field) = @_;
+  return $item->{"_search_$field"} //= do {
+    my $text = '';
+    if ($field eq 'subject') {
+      $text = _db_text($item->{msgsubject}) // '';
+    }
+    else {
+      my $raw = $item->{"msg$field"};
+      if (defined $raw && $raw ne '') {
+        my $addrs = eval { Data::JSEmail::asAddresses($raw) } || [];
+        $text = join ', ', map { join ' ', grep { defined && length } @$_{qw(name email)} } @$addrs;
+        # not an address list after all: the header as it reads
+        $text = eval { Encode::decode('MIME-Header', $raw) } // $raw unless length $text;
+      }
+    }
+    CORE::fc($text);
+  };
+}
 
 sub _messages_filter {
   my $Self = shift;

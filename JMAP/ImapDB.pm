@@ -3779,21 +3779,11 @@ sub imap_search {
   my $Self = shift;
   my @search = @_;
 
+  # (From, To, Cc, Bcc and Subject never come here: Email/query answers them
+  # from the message rows.)
   if ($Self->{is_gmail}) {
     if ($search[0] eq 'text') {
       @search = ('x-gm-raw', $search[1]);
-    }
-    if ($search[0] eq 'from') {
-      @search = ('x-gm-raw', "from:$search[1]");
-    }
-    if ($search[0] eq 'to') {
-      @search = ('x-gm-raw', "to:$search[1]");
-    }
-    if ($search[0] eq 'cc') {
-      @search = ('x-gm-raw', "cc:$search[1]");
-    }
-    if ($search[0] eq 'subject') {
-      @search = ('x-gm-raw', "subject:$search[1]");
     }
     if ($search[0] eq 'body') {
       @search = ('x-gm-raw', $search[1]);
