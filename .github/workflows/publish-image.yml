@@ -5,28 +5,33 @@ on:
     branches: [ 'master' ]
   workflow_dispatch: {}
 
-env:
-  REGISTRY: ghcr.io
-  # IMAGE_NAME is set by each job's first step: <owner>/jmap-proxy, so
-  # jmapio's repo publishes ghcr.io/jmapio/jmap-proxy and a fork publishes
-  # under its own owner (GITHUB_TOKEN can write nowhere else).  Not
-  # github.repository: the repo is jmap-perl, the image is jmap-proxy.
+# Steps only, no actions: this fork's account lets a workflow use only
+# actions from its own repositories, and a run that names actions/checkout
+# or docker/* stops before it starts.  What those actions did is a few git
+# and docker commands, which the runners already have.
+#
+# The image is ghcr.io/<owner>/jmap-proxy, lower-cased (GITHUB_TOKEN can
+# write nowhere else): ghcr.io/excubitorum/jmap-proxy here.  Not
+# github.repository: the repo is jmap-perl, the image is jmap-proxy.
+# Tags: sha-<short sha>, and latest from the default branch, as before.
+
+# One run at a time, so two quick pushes cannot leave latest on the older.
+concurrency:
+  group: publish-image
+  cancel-in-progress: false
 
 jobs:
-  # Each architecture builds natively on its own runner and pushes an
-  # untagged, digest-addressed image; the merge job collects those digests
-  # into one multi-arch tag.
+  # Each architecture builds natively on its own runner and pushes
+  # sha-<short>-<arch>; the merge job joins the two into one multi-arch tag.
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: linux/amd64
+          - arch: amd64
             runner: ubuntu-24.04
-            arch: amd64
-          - platform: linux/arm64
+          - arch: arm64
             runner: ubuntu-24.04-arm
-            arch: arm64
 
     runs-on: ${{ matrix.runner }}
 
@@ -35,55 +40,38 @@ jobs:
       packages: write
 
     steps:
-      - name: Name the image after the repository's owner
-        # registry paths must be lower case; owners need not be
-        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY_OWNER,,}/jmap-proxy" >> "$GITHUB_ENV"
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Log in to the Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Buildx
-        # push-by-digest needs the docker-container driver, not the
-        # default docker driver.
-        uses: docker/setup-buildx-action@v3
-
-      - name: Extract labels for Docker
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-
-      - name: Build and push image by digest
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-
-      - name: Record the digest
+      - name: Check out this commit
+        env:
+          TOKEN: ${{ github.token }}
         run: |
-          mkdir -p /tmp/digests
-          echo -n "${{ steps.build.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}"
+          set -eu
+          git init -q src
+          git -C src remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -C src -c http.extraHeader="Authorization: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git -C src checkout -q FETCH_HEAD
+          git -C src log -1 --format='%H %s'
 
-      - name: Upload the digest
-        uses: actions/upload-artifact@v4
-        with:
-          name: digest-${{ matrix.arch }}
-          path: /tmp/digests/*
-          retention-days: 1
-          if-no-files-found: error
+      - name: Build and push linux/${{ matrix.arch }}
+        env:
+          TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/jmap-proxy"
+          tag="$image:sha-${GITHUB_SHA::7}-$ARCH"
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --platform "linux/$ARCH" --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.url=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${GITHUB_REF_NAME}" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "org.opencontainers.image.title=jmap-perl" \
+            --label "org.opencontainers.image.description=JMAP Proxy implemented in Perl" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            -t "$tag" src
+          docker push "$tag"
 
   merge:
     needs: build
@@ -94,50 +82,23 @@ jobs:
       packages: write
 
     steps:
-      - name: Name the image after the repository's owner
-        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY_OWNER,,}/jmap-proxy" >> "$GITHUB_ENV"
-
-      - name: Download the digests
-        uses: actions/download-artifact@v4
-        with:
-          path: /tmp/digests
-          pattern: digest-*
-          merge-multiple: true
-
-      - name: Log in to the Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata (tags) for Docker
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,format=short
-
-      - name: Create the multi-arch manifest
-        id: manifest
-        working-directory: /tmp/digests
+      - name: Publish the multi-arch image
         env:
-          META_JSON: ${{ steps.meta.outputs.json }}
+          TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -eu
-          refs=""
-          for f in *; do
-            refs="$refs ${REGISTRY}/${IMAGE_NAME}@$(cat "$f")"
-          done
-          tags=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$META_JSON")
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/jmap-proxy"
+          short="sha-${GITHUB_SHA::7}"
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags="-t $image:$short"
+          if [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+            tags="$tags -t $image:latest"
+          fi
           # shellcheck disable=SC2086
-          docker buildx imagetools create $tags $refs
-          first=$(jq -cr '.tags[0]' <<< "$META_JSON")
-          echo "first_tag=$first" >> "$GITHUB_OUTPUT"
-
-      - name: Show what was published
-        env:
-          FIRST_TAG: ${{ steps.manifest.outputs.first_tag }}
-        run: docker buildx imagetools inspect "$FIRST_TAG"
+          docker buildx imagetools create $tags \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --annotation "index:org.opencontainers.image.description=JMAP Proxy implemented in Perl" \
+            "$image:$short-amd64" "$image:$short-arm64"
+          docker buildx imagetools inspect "$image:$short"
