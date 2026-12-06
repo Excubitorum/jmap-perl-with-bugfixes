@@ -7,8 +7,10 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  # Not github.repository: the repo is jmap-perl, the image is jmap-proxy.
-  IMAGE_NAME: jmapio/jmap-proxy
+  # IMAGE_NAME is set by each job's first step: <owner>/jmap-proxy, so
+  # jmapio's repo publishes ghcr.io/jmapio/jmap-proxy and a fork publishes
+  # under its own owner (GITHUB_TOKEN can write nowhere else).  Not
+  # github.repository: the repo is jmap-perl, the image is jmap-proxy.
 
 jobs:
   # Each architecture builds natively on its own runner and pushes an
@@ -33,6 +35,10 @@ jobs:
       packages: write
 
     steps:
+      - name: Name the image after the repository's owner
+        # registry paths must be lower case; owners need not be
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY_OWNER,,}/jmap-proxy" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -88,6 +94,9 @@ jobs:
       packages: write
 
     steps:
+      - name: Name the image after the repository's owner
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY_OWNER,,}/jmap-proxy" >> "$GITHUB_ENV"
+
       - name: Download the digests
         uses: actions/download-artifact@v4
         with:
