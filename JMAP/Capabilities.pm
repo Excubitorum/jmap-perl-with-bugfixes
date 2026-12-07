@@ -8,6 +8,8 @@ package JMAP::Capabilities;
 use JSON;
 require JMAP::API::Blob;   # blob_account_capabilities(), no DB needed
 require JMAP::FileNode;   # %CAPS
+require JMAP::Metadata;   # account_capability()
+require JMAP::Sieve;      # account_capability(), decode_features()
 
 use Exporter 'import';
 our @EXPORT_OK = qw(imap_account_capabilities);
@@ -56,6 +58,14 @@ sub filenode_ok {
   return (ref $f eq 'HASH' && %$f) ? 1 : 0;
 }
 
+# RFC 9661: Sieve needs a ManageSieve server that a login has worked on.
+# The parent's account details and a worker's iserver row both carry
+# sieveFeatures, which only a successful sync stores (JMAP::ImapDB).
+sub sieve_features {
+  my ($conf) = @_;
+  return $conf ? JMAP::Sieve::decode_features($conf->{sieveFeatures}) : undef;
+}
+
 sub imap_account_capabilities {
   my ($conf) = @_;
   $conf //= {};
@@ -85,6 +95,8 @@ sub imap_account_capabilities {
     JMAP::API::blob_account_capabilities(),
     'urn:ietf:params:jmap:mdn'   => {},
     'urn:ietf:params:jmap:quota' => {},
+    # draft-ietf-jmap-metadata: on Mailbox, kept by the proxy (JMAP::Metadata)
+    $JMAP::Metadata::CAPABILITY => JMAP::Metadata::account_capability(),
     ($conf->{caldavURL} ? ('urn:ietf:params:jmap:calendars' => {
       maxCalendarsPerEvent     => $MAX_CALENDARS_PER_EVENT,
       minDateTime              => '1970-01-01T00:00:00Z',
@@ -112,6 +124,7 @@ sub imap_account_capabilities {
     # The template's only variable is {id} (draft S2.1): the account is
     # expanded here, so each account advertises its own URL.  Without an
     # accountid there is no URL to give (null: no direct writes).
+    (sieve_features($conf) ? ($JMAP::Sieve::CAPABILITY => JMAP::Sieve::account_capability(sieve_features($conf))) : ()),
     (filenode_ok($conf) ? ('urn:ietf:params:jmap:filenode' => {
       %JMAP::FileNode::CAPS,
       webWriteUrlTemplate => defined $conf->{accountid} && length $conf->{accountid}

@@ -6558,6 +6558,8 @@ CREATE TABLE IF NOT EXISTS iserver (
   webdavURL TEXT,
   webdavFeatures TEXT,
   lastfilesync INTEGER,
+  sieveFeatures TEXT,
+  lastsievesync INTEGER,
   lastfoldersync DATE,
   mtime DATE NOT NULL
 );
@@ -6678,6 +6680,153 @@ EOF
 
   $dbh->do("CREATE TABLE IF NOT EXISTS imsgidtodo (msgid TEXT PRIMARY KEY NOT NULL)");
 
+}
+
+# --- Sieve (RFC 9661) over ManageSieve (RFC 5804) ---
+#
+# jsievescripts mirrors the scripts on the account's ManageSieve server
+# (JMAP::DB::sieve_mirror_*): every SieveScript method reads the mirror,
+# every write goes to the server first and then to the mirror.  ManageSieve
+# has no change tracking, so a sync lists the scripts and fetches each one
+# (a handful of small files): every 300s from the periodic sync, every 60s
+# when a SieveScript method asks.  The server's capabilities are kept in
+# iserver.sieveFeatures, which is what makes the session advertise
+# urn:ietf:params:jmap:sieve (JMAP::Capabilities).
+
+# After a failed sync, how long until the next try; doubling with each
+# failure in a row, up to $SIEVE_RETRY_MAX (in this worker's memory only,
+# like $PROBE_RETRY), so an account whose server has no ManageSieve, or
+# drops packets to its port, does not pay for it on every request.
+our $SIEVE_RETRY = 300;
+our $SIEVE_RETRY_MAX = 6 * 3600;
+
+# What the account's ManageSieve server can do (see
+# JMAP::Sieve::features_from_capabilities), or undef: no IMAP server, no
+# ManageSieve server found yet.  With $probe, an account whose server was
+# never reached is synced now (unless that failed a moment ago).
+sub sieve_features {
+  my ($Self, $probe) = @_;
+  require JMAP::Sieve;
+  $Self->begin();
+  my $row = $Self->dgetone('iserver', {}, 'imapHost, sieveFeatures');
+  $Self->commit();
+  return undef unless $row && $row->{imapHost};
+  my $f = JMAP::Sieve::decode_features($row->{sieveFeatures});
+  return $f if $f || !$probe;
+  $Self->sieve_sync_safely() or return undef;
+  return $Self->sieve_features();
+}
+
+# Whether the account's provider has a ManageSieve server at all (Gmail
+# has none): asked of the backend once, without connecting.
+sub _sieve_available {
+  my $Self = shift;
+  return $Self->{_sieve_available} if defined $Self->{_sieve_available};
+  my $yes = eval { $Self->backend_cmd('sieve_available') };
+  return 1 unless defined $yes;
+  return $Self->{_sieve_available} = $yes ? 1 : 0;
+}
+
+# Sync the mirror; false, with a warning, when the server could not be
+# reached -- and then it is not tried again for a while.  Never dies.
+sub sieve_sync_safely {
+  my $Self = shift;
+  return 0 if ($Self->{_sieve_retry_at} // 0) > time();
+  return 0 unless $Self->_sieve_available();
+  my $ok = eval { $Self->sieve_sync(); 1 };
+  my $err = $@;
+  $Self->reset() if $Self->in_transaction();
+  if ($ok) {
+    delete @$Self{qw(_sieve_failures _sieve_retry_at)};
+    return 1;
+  }
+  my $n = ++$Self->{_sieve_failures};
+  my $wait = $SIEVE_RETRY * 2 ** ($n - 1);
+  $wait = $SIEVE_RETRY_MAX if $wait > $SIEVE_RETRY_MAX;
+  $Self->{_sieve_retry_at} = time() + $wait;
+  warn "sieve: sync failed, next try in ${wait}s: $err";
+  return 0;
+}
+
+# Sync when the last sync is more than $maxage seconds old.  Never dies.
+sub sieve_sync_if_due {
+  my ($Self, $maxage) = @_;
+  $Self->begin();
+  my $row = $Self->dgetone('iserver', {}, 'imapHost, lastsievesync');
+  $Self->commit();
+  return 0 unless $row && $row->{imapHost};
+  return 1 if time() - ($row->{lastsievesync} // 0) < $maxage;
+  return $Self->sieve_sync_safely();
+}
+
+# Bring the mirror in line with the server: a script is matched by its
+# name, a changed content or active flag is an update, a name the mirror
+# does not know is a new script, one the server no longer has is
+# destroyed.  The server's capabilities are kept as they are now.  Dies
+# when the server cannot be reached.
+sub sieve_sync {
+  my $Self = shift;
+  require JMAP::Sieve;
+  my $caps = $Self->backend_cmd('sieve_cmd', 'capabilities');
+  my $list = $Self->backend_cmd('sieve_cmd', 'listscripts');
+  my %content;
+  for my $script (@$list) {
+    $content{ $script->{name} } = $Self->backend_cmd('sieve_cmd', 'getscript', $script->{name});
+  }
+  my $features = JMAP::Sieve::encode_features(JMAP::Sieve::features_from_capabilities($caps));
+
+  $Self->begin();
+  $Self->dupdate('iserver', { sieveFeatures => $features, lastsievesync => time() });
+  my %rows = map { $_->{name} => $_ } @{ $Self->dget('jsievescripts', { active => 1 }) };
+  for my $script (@$list) {
+    my $content = $content{ $script->{name} };
+    next unless defined $content;   # gone since LISTSCRIPTS: destroyed below
+    if (my $row = delete $rows{ $script->{name} }) {
+      $Self->sieve_mirror_update($row->{jsieveid}, content => $content, isActive => $script->{active});
+    }
+    else {
+      $Self->sieve_mirror_create($script->{name}, $content, $script->{active});
+    }
+  }
+  $Self->sieve_mirror_destroy($_->{jsieveid}) for values %rows;
+  $Self->commit();
+  return 1;
+}
+
+# One ManageSieve command (JMAP::Sync::ManageSieve), on the backend's kept
+# connection: a refusal is the command's answer, anything else dies.
+sub sieve_cmd {
+  my ($Self, @cmd) = @_;
+  return $Self->backend_cmd('sieve_cmd', @cmd);
+}
+
+# RENAMESCRIPT, or on a server without it (one that does not announce
+# VERSION, RFC 5804 S2.11.1) a copy under the new name, made active if the
+# old one was, and the old one deleted.  The ManageSieve answer.
+sub sieve_rename {
+  my ($Self, $old, $new, $features) = @_;
+  return $Self->sieve_cmd('renamescript', $old, $new) if $features && $features->{version};
+  my $content = $Self->sieve_cmd('getscript', $old);
+  return { ok => 0, status => 'NO', code => 'NONEXISTENT' } unless defined $content;
+  my $active = grep { $_->{name} eq $old && $_->{active} } @{ $Self->sieve_cmd('listscripts') };
+  my $r = $Self->sieve_cmd('putscript', $new, $content);
+  return $r unless $r->{ok};
+  if ($active) {
+    $r = $Self->sieve_cmd('setactive', $new);
+    return $r unless $r->{ok};
+  }
+  return $Self->sieve_cmd('deletescript', $old);
+}
+
+# CHECKSCRIPT, or on a server without it, PUTSCRIPT of a scratch script
+# that is deleted again.  The ManageSieve answer.
+sub sieve_check {
+  my ($Self, $content, $features) = @_;
+  return $Self->sieve_cmd('checkscript', $content) if $features && $features->{version};
+  my $scratch = 'jmap-proxy-check-' . new_uuid_string();
+  my $r = $Self->sieve_cmd('putscript', $scratch, $content);
+  $Self->sieve_cmd('deletescript', $scratch) if $r->{ok};
+  return $r;
 }
 
 1;

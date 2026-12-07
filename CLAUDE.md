@@ -95,6 +95,18 @@ Hard rules that are easy to violate:
   differs (prefers HTML, cuts at 256 octets mid-character).
 - `JMAP/FileNode.pm` — pure FileNode logic: ids, blob ids, name rules, globs, rights,
   reconciliation, `/set` ordering, filters and sorts. No I/O, no DB; `t/filenode-*.t`.
+- `JMAP/Sieve.pm` — pure JMAP Sieve (RFC 9661) logic: capabilities from the ManageSieve
+  server's, name rules, a ManageSieve refusal as a SetError, query filter and sort. The scripts
+  are mirrored in `jsievescripts` and synced by `ImapDB::sieve_sync` (a ManageSieve server has
+  no change tracking: list and fetch, 300s periodic, 60s on demand); `JMAP/API/Sieve.pm`
+  writes to the server first. `t/sieve.t`, `t/sieve-api.t`; `t/sieve-live.t` with
+  `SIEVE_HOST` against a real Dovecot.
+- `JMAP/Sync/ManageSieve.pm` — a blocking RFC 5804 client over a socket it is given (STARTTLS
+  is a callback), so `t/managesieve.t` drives it byte by byte. `Sync::Common::sieve_cmd`
+  keeps one logged-in connection per worker.
+- `JMAP/Metadata.pm` — pure draft-ietf-jmap-metadata logic (patch rules, subselectors,
+  filters) for Mailbox metadata, which the proxy keeps itself (`jmailboxes.metadata`);
+  `t/metadata.t`, `t/mailbox-metadata.t`.
 - `JMAP/Sync/WebDAVTalk.pm` — a `Net::DAVTalk` subclass for FileNode: PROPFIND normalised to
   entries, PUT/MKCOL/MOVE/COPY/DELETE/PROPPATCH, RFC 3744 ACLs, RFC 4331 quota, and `Probe`
   (what the server really does). Protocol only, no DB.
@@ -104,7 +116,7 @@ Hard rules that are easy to violate:
   copy under a temporary name when `onExists` would replace, rolls back by explicit ids.
 - `JMAP/API.pm` — JMAP request handler; dispatches to per-datatype method modules in
   `JMAP/API/` (`Email`, `Mailbox`, `Thread`, `Calendar`, `Contact`, `Submission`,
-  `FileNode`, `Principal`, `MDN`, `Quota`, `Preferences`, `Blob`). `JMAP/API/FileNode.pm` serves
+  `FileNode`, `Principal`, `MDN`, `Quota`, `Preferences`, `Blob`, `Sieve`). `JMAP/API/FileNode.pm` serves
   every `FileNode/*` method from the mirror (`FileNode/copy` is cross-account only, in
   `FileNodeCopy`). `JMAP/BlobConvert.pm` is the pure
   engine behind the blob extensions (RFC 9404 and the blobext draft): UTF-8 checks, digests,

@@ -95,6 +95,11 @@ my %METHOD_CAPABILITIES;
     # draft-ietf-jmap-blobext supersedes RFC 9404: Blob/get and Blob/lookup are
     # selected by either capability, Blob/set and Blob/convert only by blob2
     'urn:ietf:params:jmap:blob2' => [qw(Blob/set Blob/convert Blob/get Blob/lookup)],
+    # RFC 9661
+    'urn:ietf:params:jmap:sieve' => [qw(
+      SieveScript/get SieveScript/changes SieveScript/query SieveScript/queryChanges
+      SieveScript/set SieveScript/validate
+    )],
   );
   for my $cap (sort keys %by_capability) {
     push @{ $METHOD_CAPABILITIES{$_} }, $cap for @{ $by_capability{$cap} };

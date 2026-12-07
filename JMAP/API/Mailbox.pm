@@ -8,6 +8,7 @@ use JSON;
 use Carp;
 use Encode;
 use JMAP::Collation;
+use JMAP::Metadata;
 use JMAP::QueryChanges;
 
 my $json = JSON::XS->new->utf8->canonical();
@@ -141,7 +142,26 @@ sub _mailbox_match {
     }
   }
 
+  # draft-ietf-jmap-metadata S3.6
+  return 0 if JMAP::Metadata::filter_uses($filter)
+    && !JMAP::Metadata::condition_matches(JMAP::Metadata::decode($item->{metadata}), $filter);
+
   return 1;
+}
+
+# The metadata conditions of a Mailbox/query or /queryChanges filter: an
+# error response, or nothing.  They exist only for a request that lists the
+# capability (S3), and a malformed path is invalidArguments (S3.6).
+sub _mailbox_metadata_filter_error {
+  my ($Self, $filter) = @_;
+  return () unless JMAP::Metadata::filter_uses($filter);
+  return $Self->_transError(['error', {type => 'unsupportedFilter',
+    description => "metadata conditions need $JMAP::Metadata::CAPABILITY in using"}])
+    unless $Self->{using}{$JMAP::Metadata::CAPABILITY};
+  if (my $why = JMAP::Metadata::filter_problem($filter)) {
+    return $Self->_transError(['error', {type => 'invalidArguments', arguments => ['filter'], description => $why}]);
+  }
+  return ();
 }
 
 sub _mailbox_filter {
@@ -289,6 +309,12 @@ sub api_Mailbox_get {
   my ($user, $accountid) = $Self->_api_init($args);
   return $Self->_transError(['error', {type => 'accountNotFound'}]) unless defined $accountid;
 
+  # draft-ietf-jmap-metadata S3.1: metadata, whole or by namespace
+  my $using_md = $Self->{using}{$JMAP::Metadata::CAPABILITY};
+  my ($mderr, $mdsel) = JMAP::Metadata::get_selection($args->{properties}, $using_md);
+  return $Self->_transError(['error', {type => 'invalidArguments', arguments => ['properties'], description => $mderr}])
+    if $mderr;
+
   my $newState = "$user->{jstateMailbox}";
 
   my $data = $Self->{db}->dget('jmailboxes', { active => 1 });
@@ -309,6 +335,9 @@ sub api_Mailbox_get {
     next unless delete $want{$item->{jmailboxid}};
 
     my %rights = map { $_ => ($item->{$_} ? $JSON::true : $JSON::false) } qw(mayReadItems mayAddItems mayRemoveItems maySetSeen maySetKeywords mayCreateChild mayRename mayDelete maySubmit mayAdmin);
+    # draft-ietf-jmap-metadata S4.1.  The proxy keeps the metadata itself,
+    # for this account alone, so it never depends on the folder's IMAP ACL.
+    $rights{maySetMetadata} = $JSON::true if $using_md;
     my %rec = (
       id => "$item->{jmailboxid}",
       name => Encode::decode_utf8($item->{name}),
@@ -323,6 +352,8 @@ sub api_Mailbox_get {
     foreach my $key (keys %rec) {
       delete $rec{$key} unless _prop_wanted($args, $key);
     }
+    $rec{metadata} = JMAP::Metadata::select_value(JMAP::Metadata::decode($item->{metadata}), $mdsel)
+      if $mdsel;
 
     push @list, \%rec;
   }
@@ -353,6 +384,8 @@ sub api_Mailbox_query {
     return $Self->_transError(['error', {type => 'unsupportedSort', sort => $arg}])
       unless $valid_sort{$arg->{property} // ''};
   }
+  my @mderr = $Self->_mailbox_metadata_filter_error($args->{filter});
+  return @mderr if @mderr;
 
   my $data = $Self->{db}->dget('jmailboxes', { active => 1 });
 
@@ -435,14 +468,39 @@ sub api_Mailbox_query {
 
 sub api_Mailbox_changes {
   my ($Self, $args) = @_;
+  # draft-ietf-jmap-metadata S3.3: a request without the capability behaves
+  # as if ignoreMetadataOnlyChanges were true
+  my $ignore = !$Self->{using}{$JMAP::Metadata::CAPABILITY} || $args->{ignoreMetadataOnlyChanges};
+  # Which kinds of change a row had since $since: other properties
+  # (jnoncountsmodseq), the counts (jcountsmodseq) and metadata.  A row
+  # written before the counts were told apart has its last change in
+  # jcountsmodseq (schema v20).
+  my $other    = sub { ($_[0]{jnoncountsmodseq} // 0) > $_[1] };
+  my $counts   = sub { ($_[0]{jcountsmodseq} // 0) > $_[1] };
+  my $metadata = sub { ($_[0]{jmetadatamodseq} // 0) > $_[1] };
+  my $existing = sub { $_[0]{active} && $_[0]{jcreated} <= $_[1] };
   return $Self->_table_changes($args, method => 'Mailbox/changes',
-    table => 'jmailboxes', key => 'jmailboxid', state => 'jstateMailbox', cols => ['jnoncountsmodseq'],
-    # RFC 8621 S2.2: when only the counts changed, say so
+    table => 'jmailboxes', key => 'jmailboxid', state => 'jstateMailbox',
+    cols => [qw(jnoncountsmodseq jcountsmodseq jmetadatamodseq)],
+    # an id whose only change is its metadata is not reported
+    ($ignore ? (skip => sub {
+      my ($row, $since) = @_;
+      return $existing->($row, $since) && $metadata->($row, $since)
+        && !$other->($row, $since) && !$counts->($row, $since);
+    }) : ()),
+    # RFC 8621 S2.2: when only the counts changed, say so; and the metadata
+    # with them (draft S3.3), unless metadata-only changes are ignored
     finish => sub {
       my ($res, $rows, $since) = @_;
-      my $onlyCounts = @{ $res->{updated} } && !@{ $res->{created} }
-        && !grep { $_->{active} && $_->{jcreated} <= $since && ($_->{jnoncountsmodseq} // 0) > $since } @$rows;
-      $res->{updatedProperties} = $onlyCounts ? [qw(totalEmails unreadEmails totalThreads unreadThreads)] : JSON::null;
+      my @rows = grep { $existing->($_, $since) } @$rows;
+      if (!@{ $res->{updated} } || @{ $res->{created} } || grep { $other->($_, $since) } @rows) {
+        $res->{updatedProperties} = JSON::null;
+        return;
+      }
+      my @props;
+      push @props, qw(totalEmails unreadEmails totalThreads unreadThreads) if grep { $counts->($_, $since) } @rows;
+      push @props, 'metadata' if !$ignore && grep { $metadata->($_, $since) } @rows;
+      $res->{updatedProperties} = @props ? \@props : JSON::null;
     });
 }
 
@@ -466,6 +524,8 @@ sub api_Mailbox_queryChanges {
     return $Self->_transError(['error', {type => 'unsupportedSort', sort => $arg}])
       unless $valid_sort{$arg->{property} // ''};
   }
+  my @mderr = $Self->_mailbox_metadata_filter_error($args->{filter});
+  return @mderr if @mderr;
 
   my $data = $Self->{db}->dget('jmailboxes', { active => 1 });
 
@@ -490,11 +550,12 @@ sub api_Mailbox_queryChanges {
   my @new_ids = map { $_->{jmailboxid} } @$data;
 
   # Every Mailbox property the sort and filter use (name, sortOrder, parentId,
-  # role, isSubscribed) is mutable, so each mailbox changed since the old
-  # state is reported (RFC 8620 S5.6). The counts don't take part, so a
-  # mailbox that only got new mail (jmodseq, not jnoncountsmodseq) doesn't.
+  # role, isSubscribed, metadata) is mutable, so each mailbox changed since
+  # the old state is reported (RFC 8620 S5.6). The counts don't take part, so
+  # a mailbox that only got new mail (jmodseq, not jnoncountsmodseq) doesn't.
   my %changed = map { $_->{jmailboxid} => 1 }
-                grep { ($_->{jnoncountsmodseq} // $_->{jmodseq} // 0) > $sinceQueryState } @$data;
+                grep { ($_->{jnoncountsmodseq} // $_->{jmodseq} // 0) > $sinceQueryState
+                       || ($_->{jmetadatamodseq} // 0) > $sinceQueryState } @$data;
   my ($removed, $added) = JMAP::QueryChanges::diff($old_ids, \@new_ids, \%changed);
 
   return $Self->_transError(['error', {type => 'tooManyChanges', newQueryState => $newQueryState}])
@@ -602,6 +663,75 @@ sub api_Mailbox_set {
   };
   my (%badCreate, %badUpdate);
   $create = { %$create };
+  $update = { %$update };
+
+  # draft-ietf-jmap-metadata S3.2: metadata is the proxy's own, so it is
+  # taken out of each create and update here, checked, and written once the
+  # rest of that create or update has worked.
+  my $using_md = $Self->{using}{$JMAP::Metadata::CAPABILITY};
+  my $is_md = sub { $_[0] =~ m{\A(?:metadata|privateMetadata)(?:/|\z)} };
+  my (%createMeta, %updateMeta);
+  $Self->begin();
+  my $mdtotal = $Self->{db}->metadata_bytes();
+  my %mdbytes = map { $_ => JMAP::Metadata::byte_size($Self->{db}->mailbox_metadata($_)) }
+                grep { $byid{$_} } map { $Self->idmap($_) } keys %$update;
+  $Self->commit();
+  # S3.2.1 and S5: overQuota past what one mailbox or the account may hold;
+  # Bulwark reads "exceeds the maximum" as "too large"
+  my $over = sub {
+    my ($new, $old) = @_;
+    my $size = JMAP::Metadata::byte_size($new);
+    return { type => 'overQuota', description => "The metadata ($size bytes) exceeds the maximum of"
+             . " $JMAP::Metadata::MAX_BYTES_PER_OBJECT bytes for a mailbox" }
+      if $size > $JMAP::Metadata::MAX_BYTES_PER_OBJECT;
+    return { type => 'overQuota', description => "The metadata exceeds the maximum of"
+             . " $JMAP::Metadata::MAX_BYTES_PER_ACCOUNT bytes for the account" }
+      if $mdtotal - $old + $size > $JMAP::Metadata::MAX_BYTES_PER_ACCOUNT;
+    $mdtotal += $size - $old;
+    return undef;
+  };
+  for my $cid (sort keys %$create) {
+    next unless ref $create->{$cid} eq 'HASH';
+    my @keys = grep { $is_md->($_) } keys %{$create->{$cid}} or next;
+    my %item = %{$create->{$cid}};
+    my %md = map { $_ => delete $item{$_} } @keys;
+    my ($value, $err);
+    if (my @other = grep { $_ ne 'metadata' } @keys) {
+      $err = { type => 'invalidProperties', properties => [sort @other] };
+    }
+    else {
+      ($value, $err) = JMAP::Metadata::create_value($md{metadata}, $using_md);
+      $err //= $over->($value, 0);
+    }
+    if ($err) {
+      $badCreate{$cid} = $err;
+      delete $create->{$cid};
+      next;
+    }
+    $createMeta{$cid} = $value if %$value;
+    $create->{$cid} = \%item;
+  }
+  for my $jid (sort keys %$update) {
+    next unless ref $update->{$jid} eq 'HASH';
+    my @keys = grep { $is_md->($_) } keys %{$update->{$jid}} or next;
+    my %item = %{$update->{$jid}};
+    my %md = map { $_ => delete $item{$_} } @keys;
+    $update->{$jid} = \%item;
+    my $id = $Self->idmap($jid);
+    next unless $byid{$id};    # update_mailboxes answers notFound
+    $Self->begin();
+    my $stored = $Self->{db}->mailbox_metadata($id);
+    $Self->commit();
+    my ($value, $err) = JMAP::Metadata::apply_update($stored, \%md, $using_md);
+    $err //= $over->($value, $mdbytes{$id} // 0);
+    if ($err) {
+      $badUpdate{$jid} = $err;
+      delete $update->{$jid};
+      next;
+    }
+    $updateMeta{$jid} = $value;
+  }
+
   for my $cid (sort keys %$create) {
     next unless ref $create->{$cid} eq 'HASH';
     my @bad = _mailbox_bad_props($create->{$cid}, undef, \%roles);
@@ -622,9 +752,13 @@ sub api_Mailbox_set {
     my $role = $create->{$cid}{role} // next;
     $roles{$role} = $created->{$cid}{id};
   }
+  if (my @withmd = grep { $created->{$_} } sort keys %createMeta) {
+    $Self->begin();
+    $Self->{db}->set_mailbox_metadata($created->{$_}{id}, $createMeta{$_}) for @withmd;
+    $Self->commit();
+  }
 
   my $patchInvalid = $Self->_resolve_patch($update, 'api_Mailbox_get');
-  $update = { %$update };
   for my $jid (sort keys %$update) {
     next unless ref $update->{$jid} eq 'HASH';
     my $id = $Self->idmap($jid);
@@ -645,6 +779,11 @@ sub api_Mailbox_set {
   }
 
   ($updated, $notUpdated) = $Self->{db}->update_mailboxes($update, sub { $Self->idmap(shift) });
+  if (my @withmd = grep { $updated && exists $updated->{$_} } sort keys %updateMeta) {
+    $Self->begin();
+    $Self->{db}->set_mailbox_metadata($Self->idmap($_), $updateMeta{$_}) for @withmd;
+    $Self->commit();
+  }
   ($destroyed, $notDestroyed) = $Self->{db}->destroy_mailboxes($destroy, $args->{onDestroyRemoveEmails});
   $notCreated = { %{$notCreated || {}}, %badCreate };
   $notUpdated = { %{$notUpdated || {}}, %badUpdate };
@@ -658,6 +797,7 @@ sub api_Mailbox_set {
     for my $cid (keys %$created) {
       my $full = $byid{$created->{$cid}{id}} or next;
       for my $prop (keys %$full) {
+        next if $prop eq 'metadata' && $createMeta{$cid};    # as the client gave it
         $created->{$cid}{$prop} = $full->{$prop}
           unless exists $create->{$cid}{$prop} && $prop ne 'id';
       }

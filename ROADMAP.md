@@ -585,6 +585,41 @@ Follow-ups:
 
 ---
 
+### RFC 9661 — JMAP Sieve over ManageSieve ✅
+
+IMAP-backed accounts whose IMAP host runs a ManageSieve server (RFC 5804, port 4190 or
+`JMAP_SIEVE_PORT`) advertise `urn:ietf:params:jmap:sieve`, once a login there has worked
+(`iserver.sieveFeatures`; Gmail has none). `jsievescripts` mirrors the scripts (schema v20):
+reads come from it, writes go to the server first. ManageSieve has no change tracking, so a
+sync lists and fetches every script: every 300s from the periodic sync, every 60s when a
+SieveScript method asks; a failed sync backs off (5 min doubling to 6 h).
+
+- [x] `SieveScript/get|changes|query|queryChanges|set|validate`; `onSuccessActivateScript`
+      (`#creation` too) and `onSuccessDeactivateScript`, deactivation first; `alreadyExists`
+      with `existingId`, `invalidSieve` with the server's line, `tooLarge`/`overQuota` from
+      `QUOTA/MAXSIZE`/`QUOTA/MAXSCRIPTS`, `sieveIsActive`; a script's id survives a rename
+      through the proxy (another client's rename is a destroy and a create)
+- [x] blobIds `s-<sha1>` of the content; uploads (`f-`) and `Blob/upload` references are read
+- [x] STARTTLS whenever offered, verified like the account's IMAP; no STARTTLS only for an
+      account on unencrypted IMAP (`imapSSL` 1); SASL PLAIN
+- [x] `mailboxid` is never offered: a proxy Mailbox id is not the server's MAILBOXID
+- [x] `t/managesieve.t` (protocol, byte-at-a-time), `t/sieve.t`, `t/sieve-api.t` (fake server),
+      `t/sieve-live.t` (Dovecot 2.3.21, as mailcow runs it; `SIEVE_HOST=...`)
+- [ ] `maxSizeScript`/`maxNumberScripts` are null: ManageSieve does not say
+- [ ] VacationResponse is still not a Sieve script (RFC 9661 S4 would then apply)
+- [ ] `Blob/lookup` does not know `SieveScript`
+
+### draft-ietf-jmap-metadata-05 — Mailbox metadata ✅
+
+`urn:ietf:params:jmap:metadata` on Mailbox, kept by the proxy (`jmailboxes.metadata`,
+schema v20), not on the IMAP server: vendor namespaces only, no `privateMetadata`.
+`JMAP/Metadata.pm` is the pure part (`t/metadata.t`), `t/mailbox-metadata.t` the methods:
+patches and subselectors, `maySetMetadata`, `overQuota` (64 KiB a mailbox, 1 MiB an account),
+`Mailbox/changes` with `ignoreMetadataOnlyChanges` and `updatedProperties`, and the
+`metadataExists`/`metadataTextContains`/`metadataTextEquals` filters.
+
+---
+
 ## Architecture review (2026-11-07)
 
 Four reviews of the proxy (server process, storage/sync, method layer, FileNode) and three of

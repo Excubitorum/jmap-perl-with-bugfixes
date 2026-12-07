@@ -52,6 +52,7 @@ my %TABLE2GROUPS = (
   jcontactgroupmap => ['ContactGroup'],
   jcontacts => ['Contact'],
   jsubmission => ['EmailSubmission'],
+  jsievescripts => ['SieveScript'],
   jfilenodes => ['FileNode'],
   jclientprefs => ['ClientPreferences'],
   jcalendarprefs => ['CalendarPreferences'],
@@ -269,7 +270,7 @@ sub commit {
       next unless grep { $_ } @{ $delta{$mb} };
       my $cur = $Self->dgetone('jmailboxes', { jmailboxid => $mb }, join(',', @cols)) or next;
       my %update = map { ($cols[$_] => ($cur->{ $cols[$_] } // 0) + $delta{$mb}[$_]) } 0 .. 3;
-      $Self->dmaybedirty('jmailboxes', \%update, { jmailboxid => $mb });
+      $Self->dmaybedirty('jmailboxes', \%update, { jmailboxid => $mb }, 'jcountsmodseq');
     }
   }
 
@@ -285,7 +286,7 @@ sub commit {
 
       $update{$_} += 0 for keys %update;  # make sure they're numeric
 
-      $Self->dmaybedirty('jmailboxes', \%update, {jmailboxid => $jmailboxid});
+      $Self->dmaybedirty('jmailboxes', \%update, {jmailboxid => $jmailboxid}, 'jcountsmodseq');
     }
   }
   # The state is saved whether or not anyone is listening: a worker without
@@ -534,6 +535,9 @@ sub get_blob {
   if ($blobId =~ /^d-/) {
     return $Self->can('get_filenode_blob') ? $Self->get_filenode_blob($blobId) : ();
   }
+
+  # a Sieve script's content, by its hash (JMAP::API::Sieve)
+  return $Self->sieve_blob($1) if $blobId =~ /\As-([0-9a-f]{40})\z/;
 
   return () unless $blobId =~ m/^([mf])-([^-]+)(?:-(.*))?/;
   my $source = $1;
@@ -1383,7 +1387,7 @@ sub get_submission_changes {
     {}, $since_modseq);
 }
 
-my $USER_SCHEMA_VERSION = 19;
+my $USER_SCHEMA_VERSION = 20;
 
 # The /queryChanges snapshots: one row per (type, params, state), the ids
 # in order.  The same query at the same state has the same result, so a
@@ -1427,6 +1431,99 @@ sub load_query {
   return undef unless defined $ids;
   return decode_json($ids) if substr($ids, 0, 1) eq '[';   # an earlier version's JSON
   return [ length $ids ? split(/\n/, $ids, -1) : () ];
+}
+
+# A Mailbox's metadata (JMAP::Metadata), as stored: {} for none.
+# Call in a transaction.
+sub mailbox_metadata {
+  my ($Self, $jmailboxid) = @_;
+  require JMAP::Metadata;
+  return JMAP::Metadata::decode($Self->dgetfield('jmailboxes', { jmailboxid => $jmailboxid }, 'metadata'));
+}
+
+# The bytes all active mailboxes' metadata take, but $except's.
+# Call in a transaction.
+sub metadata_bytes {
+  my ($Self, $except) = @_;
+  my ($n) = $Self->dbh->selectrow_array(
+    "SELECT COALESCE(SUM(LENGTH(CAST(metadata AS BLOB))), 0) FROM jmailboxes"
+    . " WHERE active = 1 AND metadata IS NOT NULL AND jmailboxid != ?", {}, $except // '');
+  return $n // 0;
+}
+
+# Store a Mailbox's metadata; a change is a change of the Mailbox (draft
+# S2.2), marked in jmetadatamodseq so Mailbox/changes can tell it from the
+# others.  Call in a transaction.
+sub set_mailbox_metadata {
+  my ($Self, $jmailboxid, $metadata) = @_;
+  require JMAP::Metadata;
+  $Self->dmaybedirty('jmailboxes', { metadata => JMAP::Metadata::encode($metadata) },
+                     { jmailboxid => $jmailboxid }, 'jmetadatamodseq');
+}
+
+# The Sieve script mirror (jsievescripts, RFC 9661).  Names and content are
+# octets, as ManageSieve has them.  The blobId of a script's content is
+# "s-" and its SHA-1, so the content of a script that has since changed or
+# gone can still be downloaded.  Call these in a transaction.
+sub _sieve_content_cols {
+  my ($content) = @_;
+  require Digest::SHA;
+  return (content => $content, sha1 => Digest::SHA::sha1_hex($content), size => length $content);
+}
+
+sub sieve_mirror_create {
+  my ($Self, $name, $content, $isActive) = @_;
+  require Data::UUID::LibUUID;
+  my $id = Data::UUID::LibUUID::new_uuid_string();
+  $Self->dmake('jsievescripts', { jsieveid => $id, name => $name, isActive => $isActive ? 1 : 0,
+                                  _sieve_content_cols($content) });
+  return $id;
+}
+
+# %v: any of name, content and isActive; only a real change is a change
+sub sieve_mirror_update {
+  my ($Self, $id, %v) = @_;
+  my %cols;
+  $cols{name} = $v{name} if exists $v{name};
+  $cols{isActive} = $v{isActive} ? 1 : 0 if exists $v{isActive};
+  %cols = (%cols, _sieve_content_cols($v{content})) if exists $v{content};
+  $Self->dmaybedirty('jsievescripts', \%cols, { jsieveid => $id }) if %cols;
+}
+
+sub sieve_mirror_destroy {
+  my ($Self, $id) = @_;
+  $Self->dmaybedirty('jsievescripts', { active => 0 }, { jsieveid => $id });
+}
+
+# (type, content) of a script's content by its SHA-1, as get_blob answers
+sub sieve_blob {
+  my ($Self, $sha1) = @_;
+  $Self->begin();
+  my $content = $Self->dgetfield('jsievescripts', { sha1 => $sha1 }, 'content');
+  $Self->commit();
+  return defined $content ? ('application/sieve', $content) : ();
+}
+
+# The mirror of the account's Sieve scripts (RFC 9661), as its ManageSieve
+# server holds them: names and content as octets, isActive the script the
+# server runs.  ManageSieve knows a script only by its name, so the id is
+# the proxy's own; a script another client renames is a destroy and a create.
+sub _create_sieve_table {
+  my ($Self, $dbh) = @_;
+  $dbh->do(<<EOF);
+CREATE TABLE IF NOT EXISTS jsievescripts (
+  jsieveid TEXT PRIMARY KEY,
+  name TEXT,
+  content BLOB,
+  sha1 TEXT,
+  size INTEGER,
+  isActive INTEGER,
+  jcreated INTEGER,
+  jmodseq INTEGER,
+  mtime DATE,
+  active BOOLEAN
+);
+EOF
 }
 
 sub _create_user_tables {
@@ -1497,9 +1594,12 @@ CREATE TABLE IF NOT EXISTS jmailboxes (
   unreadEmails INTEGER NOT NULL DEFAULT 0,
   totalThreads INTEGER NOT NULL DEFAULT 0,
   unreadThreads INTEGER NOT NULL DEFAULT 0,
+  metadata TEXT,
   jcreated INTEGER,
   jmodseq INTEGER,
   jnoncountsmodseq INTEGER,
+  jcountsmodseq INTEGER,
+  jmetadatamodseq INTEGER,
   mtime DATE,
   active BOOLEAN
 );
@@ -1539,6 +1639,7 @@ CREATE TABLE IF NOT EXISTS account (
   jstateCalendarPreferences TEXT NOT NULL DEFAULT 1,
   jstateEmailSubmission TEXT NOT NULL DEFAULT 1,
   jstateFileNode TEXT NOT NULL DEFAULT 1,
+  jstateSieveScript TEXT NOT NULL DEFAULT 1,
   mtime DATE
 );
 EOF
@@ -1715,6 +1816,8 @@ CREATE TABLE IF NOT EXISTS jcalendarprefs (
   active BOOLEAN
 );
 EOF
+
+  $Self->_create_sieve_table($dbh);
 
   $dbh->do(<<EOF);
 CREATE TABLE IF NOT EXISTS jqueries (
@@ -2130,6 +2233,38 @@ EOF
     };
     if ($@) { $dbh->rollback; die "user DB migration to v19 failed: $@" }
     $v = 19;
+  }
+  if ($v < 20) {
+    eval {
+      $dbh->begin_work;
+      # A Mailbox's metadata (draft-ietf-jmap-metadata, kept here and not on
+      # the IMAP server), and when it and the counts last changed, so that
+      # Mailbox/changes can tell a change of either from one of the other
+      # properties (jnoncountsmodseq).  Not knowing when the counts of an
+      # existing mailbox changed, its last change is taken for one.
+      my %mcols = map { $_->[1] => 1 } @{ $dbh->selectall_arrayref("PRAGMA table_info(jmailboxes)") || [] };
+      for my $col ('metadata TEXT', 'jcountsmodseq INTEGER', 'jmetadatamodseq INTEGER') {
+        my ($name) = split / /, $col;
+        $dbh->do("ALTER TABLE jmailboxes ADD COLUMN $col") unless $mcols{$name};
+      }
+      $dbh->do("UPDATE jmailboxes SET jcountsmodseq = jmodseq WHERE jcountsmodseq IS NULL");
+      # JMAP Sieve (RFC 9661): the mirror of the ManageSieve server's
+      # scripts, its state, and what the server can do (iserver only exists
+      # for IMAP-backed accounts)
+      $Self->_create_sieve_table($dbh);
+      my %acols = map { $_->[1] => 1 } @{ $dbh->selectall_arrayref("PRAGMA table_info(account)") || [] };
+      $dbh->do("ALTER TABLE account ADD COLUMN jstateSieveScript TEXT NOT NULL DEFAULT 1")
+        if %acols && !$acols{jstateSieveScript};
+      my %icols = map { $_->[1] => 1 } @{ $dbh->selectall_arrayref("PRAGMA table_info(iserver)") || [] };
+      for my $col ('sieveFeatures TEXT', 'lastsievesync INTEGER') {
+        my ($name) = split / /, $col;
+        $dbh->do("ALTER TABLE iserver ADD COLUMN $col") if %icols && !$icols{$name};
+      }
+      $dbh->do('PRAGMA user_version = 20');
+      $dbh->commit;
+    };
+    if ($@) { $dbh->rollback; die "user DB migration to v20 failed: $@" }
+    $v = 20;
   }
   $Self->_ensure_indexes($dbh);
 }

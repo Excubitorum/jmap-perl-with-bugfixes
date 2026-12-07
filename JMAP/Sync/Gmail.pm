@@ -107,4 +107,8 @@ sub imap_labels {
   return \%res;
 }
 
+
+# Gmail has no ManageSieve server (its filters are its own)
+sub _sieve_host { undef }
+
 1;

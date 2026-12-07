@@ -68,7 +68,7 @@ is_deeply($again, $first, 'and answers the same');
   $dbh->disconnect;
   JMAP::ImapDB->new('old18');
   $dbh = DBI->connect("dbi:SQLite:dbname=$file", undef, undef, { RaiseError => 1 });
-  is(($dbh->selectrow_array('PRAGMA user_version'))[0], 19, 'v18 migrates to the current version');
+  is(($dbh->selectrow_array('PRAGMA user_version'))[0], 20, 'v18 migrates to the current version');
   is_deeply($dbh->selectcol_arrayref('SELECT msgid FROM jrawmessage WHERE summarised IS NOT NULL ORDER BY msgid'),
             ['had'], 'a row with a preview counts as summarised; one without is worked out again, once');
 }

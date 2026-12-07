@@ -939,6 +939,9 @@ sub run_backend_worker {
         if ($args->{force}) { $db->sync_files_safely() }
         else                { $db->sync_files_if_due(300, { first => 0 }) }   # first walk: backfill worker
       }
+      # Sieve scripts (RFC 9661): a few small files, but a ManageSieve
+      # login each time, so every 300s; never dies
+      $db->sieve_sync_if_due($args->{force} ? 0 : 300) if $db->can('sieve_sync_if_due');
       # sync_folders() may have turned up folders needing backfill after
       # the account's one-shot needs_backfill flag was already cleared
       # (new folders, or folders that previously got merged onto the
@@ -1757,6 +1760,8 @@ sub _account_details_child {
     webdavURL  => $iserver->{webdavURL},
     # FileNode is advertised only once a Probe of the WebDAV server worked
     filenode   => JMAP::Capabilities::filenode_ok($iserver) ? 1 : 0,
+    # Sieve is advertised once a ManageSieve login has worked
+    sieveFeatures => $iserver->{sieveFeatures},
     folders    => $folders,
     messages   => $messages,
   };
@@ -2003,6 +2008,8 @@ my %KNOWN_CAPABILITIES = map { $_ => 1 } qw(
   urn:ietf:params:jmap:blob
   urn:ietf:params:jmap:blob2
   urn:ietf:params:jmap:filenode
+  urn:ietf:params:jmap:metadata
+  urn:ietf:params:jmap:sieve
 );
 
 sub do_session {
@@ -2052,6 +2059,11 @@ sub do_session {
           }
           else {
             $acct_caps = imap_account_capabilities({ %$a, baseurl => $BASEURL });
+            # RFC 9661 S1.2.1: the session's value names the implementation
+            if (my $sf = JMAP::Capabilities::sieve_features($a)) {
+              $top_caps{$JMAP::Sieve::CAPABILITY} //= JMAP::Sieve::session_capability($sf);
+              $primary_for{$JMAP::Sieve::CAPABILITY} //= $aid;
+            }
             $top_caps{$_} //= {} for keys %$acct_caps;
             $primary_for{'urn:ietf:params:jmap:mail'}       //= $aid;
             $primary_for{'urn:ietf:params:jmap:submission'} //= $aid;

@@ -6,6 +6,8 @@ use JMAP::Dispatch;
 use JMAP::CallSummary;
 use JMAP::Collation;
 use JMAP::Capabilities ();
+use JMAP::Metadata ();
+use JMAP::Sieve ();
 use Carp;
 use JMAP::DB;
 use strict;
@@ -197,6 +199,7 @@ my %PARAM_SCHEMA = (
     accountId          => 'string?',
     sinceState         => 'string',
     maxChanges         => 'uint?',
+    ignoreMetadataOnlyChanges => 'bool?',   # draft-ietf-jmap-metadata S3.3
   },
   'Thread/get' => {
     accountId          => 'string?',
@@ -206,6 +209,49 @@ my %PARAM_SCHEMA = (
     accountId          => 'string?',
     sinceState         => 'string',
     maxChanges         => 'uint?',
+  },
+  # RFC 9661 (JMAP/API/Sieve.pm)
+  'SieveScript/get' => {
+    accountId          => 'string?',
+    ids                => '[string]?',
+    properties         => '[string]?',
+  },
+  'SieveScript/changes' => {
+    accountId          => 'string?',
+    sinceState         => 'string',
+    maxChanges         => 'uint?',
+  },
+  'SieveScript/set' => {
+    accountId          => 'string?',
+    ifInState          => 'string?',
+    create             => '{object}?',
+    update             => '{object}?',
+    destroy            => '[string]?',
+    onSuccessActivateScript   => 'string?',
+    onSuccessDeactivateScript => 'bool?',
+  },
+  'SieveScript/query' => {
+    accountId          => 'string?',
+    filter             => 'object?',
+    sort               => '[object]?',
+    position           => 'int?',
+    anchor             => 'string?',
+    anchorOffset       => 'int?',
+    limit              => 'uint?',
+    calculateTotal     => 'bool?',
+  },
+  'SieveScript/queryChanges' => {
+    accountId          => 'string?',
+    filter             => 'object?',
+    sort               => '[object]?',
+    sinceQueryState    => 'string',
+    maxChanges         => 'uint?',
+    upToId             => 'string?',
+    calculateTotal     => 'bool?',
+  },
+  'SieveScript/validate' => {
+    accountId          => 'string?',
+    blobId             => 'string',
   },
 );
 
@@ -219,6 +265,13 @@ my %GET_PROPERTIES = (
   'VacationResponse/get' => [qw(id isEnabled fromDate toDate subject textBody htmlBody)],
   'Quota/get'   => [qw(id resourceType used hardLimit scope name types
                        warnLimit softLimit description)],
+  'SieveScript/get' => [qw(id name blobId isActive)],
+);
+# Further /get properties an extension adds, by a test of the name:
+# draft-ietf-jmap-metadata's metadata and its subselectors.  The method
+# itself rejects a malformed subselector.
+my %GET_PROPERTIES_EXTRA = (
+  'Mailbox/get' => \&JMAP::Metadata::is_get_property,
 );
 
 # The FilterCondition properties each /query understands. RFC 8620 S5.5: a
@@ -226,7 +279,7 @@ my %GET_PROPERTIES = (
 my @EMAIL_FILTER = qw(inMailbox inMailboxOtherThan before after minSize maxSize
   allInThreadHaveKeyword someInThreadHaveKeyword noneInThreadHaveKeyword
   hasKeyword notKeyword hasAttachment text from to cc bcc subject body header);
-my @MAILBOX_FILTER = qw(parentId name role hasAnyRole isSubscribed);
+my @MAILBOX_FILTER = (qw(parentId name role hasAnyRole isSubscribed), @JMAP::Metadata::FILTER_CONDITIONS);
 my @FILENODE_FILTER = qw(isTopLevel parentId ancestorId descendantId nodeType role hasAnyRole
   blobId isExecutable createdBefore createdAfter modifiedBefore modifiedAfter accessedBefore
   accessedAfter minSize maxSize name nameMatch mediaType mediaTypeMatch text);
@@ -238,6 +291,8 @@ my %FILTER_CONDITIONS = (
   'Mailbox/queryChanges' => \@MAILBOX_FILTER,
   'FileNode/query'        => \@FILENODE_FILTER,
   'FileNode/queryChanges' => \@FILENODE_FILTER,
+  'SieveScript/query'        => \@JMAP::Sieve::FILTER_CONDITIONS,
+  'SieveScript/queryChanges' => \@JMAP::Sieve::FILTER_CONDITIONS,
 );
 
 # Returns a description of the first problem in a filter tree, or undef.
@@ -541,7 +596,8 @@ sub handle_request {
         }
         if (my $known = $GET_PROPERTIES{$command} and ref $myargs->{properties} eq 'ARRAY') {
           my %known = map { $_ => 1 } @$known;
-          if (my @unknown = grep { !$known{$_} } @{$myargs->{properties}}) {
+          my $extra = $GET_PROPERTIES_EXTRA{$command} || sub { 0 };
+          if (my @unknown = grep { !$known{$_} && !$extra->($_) } @{$myargs->{properties}}) {
             $Self->push_results($tag, ['error', {
               type => 'invalidArguments', arguments => ['properties'],
               description => 'unknown properties: ' . join(', ', @unknown),
@@ -800,6 +856,8 @@ sub _check_filter {
 #   check    code ref ($user, $sinceState): an extra reason the state cannot
 #            be calculated from (true means cannotCalculateChanges)
 #   cols     further columns, for finish
+#   skip     code ref ($row, $sinceState): leave this row out altogether,
+#            before maxChanges counts the rows
 #   finish   code ref ($response, \@rows, $sinceState) adding to the response
 sub _table_changes {
   my ($Self, $args, %o) = @_;
@@ -815,6 +873,7 @@ sub _table_changes {
 
   my $data = $Self->{db}->dget($o{table}, { jmodseq => ['>', $since] },
                                join(',', $o{key}, qw(active jcreated jmodseq), @{ $o{cols} || [] }));
+  $data = [ grep { !$o{skip}->($_, $since) } @$data ] if $o{skip};
   my $partial;
   ($data, $partial) = $Self->_limit_changes($data, $args, \$newState);
   return $Self->_transError(['error', {type => 'cannotCalculateChanges', newState => $newState}]) unless defined $data;
@@ -909,6 +968,7 @@ require JMAP::API::Quota;
 require JMAP::API::Principal;
 require JMAP::API::ShareNotification;
 require JMAP::API::Blob;
+require JMAP::API::Sieve;
 
 # The properties a Calendar or AddressBook create ($current undef) or update
 # ($current = the record as /get returns it) gets wrong:

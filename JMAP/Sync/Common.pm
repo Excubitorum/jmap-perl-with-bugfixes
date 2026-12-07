@@ -9,6 +9,7 @@ use Data::UUID::LibUUID;
 use JMAP::Sync::CalDAVTalk;
 use Text::JSContact ();
 use JMAP::Sync::IMAPSocket;
+use JMAP::Sync::ManageSieve;
 use JSON ();
 use Mail::IMAPTalk;
 use JMAP::EmailSummary;
@@ -64,6 +65,9 @@ sub disconnect {
   if ($Self->{imap}) {
     $Self->{imap}->logout();
     delete $Self->{imap};
+  }
+  if (my $sieve = delete $Self->{sieve}) {
+    $sieve->logout();
   }
 }
 
@@ -1453,6 +1457,80 @@ sub get_quota {
     }
   }
   return \@quotas;
+}
+
+# --- ManageSieve (RFC 5804), behind JMAP Sieve (RFC 9661) ---
+
+# The server is the IMAP host, on the port RFC 5804 registers.  Seconds to
+# wait for it: a host that drops packets to the port must not hold the
+# worker for the whole IMAP timeout.
+our $SIEVE_PORT    = $ENV{JMAP_SIEVE_PORT} || 4190;
+our $SIEVE_TIMEOUT = $ENV{JMAP_SIEVE_TIMEOUT} || 30;
+
+# The ManageSieve host, or undef for a provider that has none
+sub _sieve_host { $_[0]{auth}{imapHost} }
+
+sub sieve_available { return defined $_[0]->_sieve_host() ? 1 : 0 }
+
+# A logged-in ManageSieve connection, kept for the life of the worker.  The
+# password goes over TLS: STARTTLS whenever the server offers it, verified
+# like the account's IMAP connection.  Without STARTTLS only an account
+# whose IMAP is unencrypted too (imapSSL 1) logs in, and that one's TLS is
+# not verified either: the account trusts its network already.
+sub _sieve_connect {
+  my $Self = shift;
+  if (my $ms = $Self->{sieve}) {
+    # Dovecot drops a client that has been idle for a while
+    return $ms if !$ms->is_closed && (time() - ($Self->{sieve_used} // 0) < 30 || $ms->noop);
+    delete $Self->{sieve};
+  }
+  my $host = $Self->_sieve_host() // die "ManageSieve: this provider has no ManageSieve server\n";
+  my $port = $SIEVE_PORT;
+  warn "ManageSieve: connecting to $host:$port as " . ($Self->{auth}{username} // '?') . "\n"
+    if $ENV{JMAP_DEBUG};
+  my $socket = JMAP::Sync::IMAPSocket::connect_to(0, $SIEVE_TIMEOUT, PeerHost => $host, PeerPort => $port)
+    or die "ManageSieve: cannot connect to $host:$port: " . ($@ || $! || 'unknown error') . "\n";
+  my $ms = JMAP::Sync::ManageSieve->new(socket => $socket);
+  my $plain = ($Self->{auth}{imapSSL} || 1) == 1;
+  if (exists $ms->capabilities->{STARTTLS}) {
+    my %extra = $Self->_imap_extra();
+    my @ssl = map { $_ => $extra{$_} } grep { /^SSL_/ } keys %extra;
+    my $is_ip = $host =~ /\A[0-9.]+\z/ || $host =~ /:/;
+    $ms->starttls(sub {
+      IO::Socket::SSL->start_SSL($_[0],
+        ($is_ip ? () : (SSL_hostname => $host)),
+        SSL_verifycn_name   => $host,
+        SSL_verifycn_scheme => 'default',
+        ($plain ? (SSL_verify_mode => 0) : ()),
+        @ssl,
+      ) || die((IO::Socket::SSL::errstr() || 'unknown error') . "\n");
+    });
+  }
+  elsif (!$plain) {
+    die "ManageSieve: $host:$port offers no STARTTLS, and the password is not sent unencrypted\n";
+  }
+  $ms->authenticate($Self->{auth}{username}, $Self->{auth}{password});
+  $Self->{sieve_used} = time();
+  return $Self->{sieve} = $ms;
+}
+
+my %SIEVE_COMMANDS = map { $_ => 1 } qw(capabilities listscripts getscript putscript
+  checkscript havespace setactive deletescript renamescript);
+
+# One ManageSieve command (JMAP::Sync::ManageSieve) on the kept connection.
+# A refusal is the command's own answer; anything else dies, and drops the
+# connection so that the next command makes a new one.
+sub sieve_cmd {
+  my ($Self, $cmd, @args) = @_;
+  die "ManageSieve: unknown command $cmd\n" unless $SIEVE_COMMANDS{$cmd};
+  my $ms = $Self->_sieve_connect();
+  my $res = eval { $ms->$cmd(@args) };
+  if (my $err = $@) {
+    delete $Self->{sieve};
+    die $err;
+  }
+  $Self->{sieve_used} = time();
+  return $res;
 }
 
 1;
