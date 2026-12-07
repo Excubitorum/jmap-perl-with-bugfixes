@@ -4550,6 +4550,31 @@ sub get_raw_message {
   return ($type, $res->{data});
 }
 
+# The label sync_folders gives a folder (Sync::Common::folder_label): its IMAP
+# name below the personal prefix, still in modified UTF-7. sync_folders matches
+# LIST rows to ifolders by label, so a folder made or renamed here must carry
+# the same one. With the JMAP name instead ("Büro" for "B&APw-ro", "Rechnungen"
+# for "INBOX/Rechnungen") the next sync took it for another folder, dropped the
+# row and made a new one, and the mailbox could come back under a new id.
+# Call in a transaction.
+sub _imap_label {
+  my ($Self, $imapname, $sep) = @_;
+  my $prefix = $Self->dgetfield('iserver', {}, 'imapPrefix') // '';
+  return JMAP::Sync::Common::folder_label($prefix, [[], $sep, $imapname]);
+}
+
+# Mirror isSubscribed to the server's subscription of the folder. Best effort:
+# the folder itself is fine either way, so a refusal is logged, not returned.
+# Call outside a transaction.
+sub _imap_subscribe {
+  my ($Self, $imapname, $on) = @_;
+  my $res = eval { $Self->backend_cmd('subscribe_mailbox', $imapname, $on) };
+  return 1 if $res && ($res->[1] // '') eq 'ok';
+  my $why = $@ || join(' ', grep { defined } @{$res || []}[1, 2]);
+  $Self->log('warning', ($on ? 'SUBSCRIBE' : 'UNSUBSCRIBE') . " $imapname failed: $why");
+  return 0;
+}
+
 sub create_mailboxes {
   my $Self = shift;
   my $new = shift;
@@ -4703,7 +4728,7 @@ sub create_mailboxes {
       my $ifolderid = $Self->dinsert('ifolders', {
         sep => $sep,
         imapname => $imapname,
-        label => $mailbox->{name},
+        label => $Self->_imap_label($imapname, $sep),
         jmailboxid => $jmailboxid,
         uidvalidity => $status->{uidvalidity},
         uidnext => $status->{uidnext},
@@ -4725,6 +4750,11 @@ sub create_mailboxes {
       }, 'jnoncountsmodseq');
 
       $Self->commit();
+
+      # CREATE leaves a folder unsubscribed, which hid every folder made here
+      # from Thunderbird, Outlook and SOGo although it was on the server.
+      $Self->_imap_subscribe($imapname, 1)
+        if !exists $mailbox->{isSubscribed} || $mailbox->{isSubscribed};
 
       $createmap{$cid} = { id => $jmailboxid };
     }
@@ -4755,10 +4785,18 @@ sub update_mailboxes {
     my %bad;
 
     my $data = $Self->dgetone('jmailboxes', {jmailboxid => $jid, active => 1});
-    my $old = $Self->dgetone('ifolders', { jmailboxid => $jid }, 'imapname,ifolderid');
+    my $old = $Self->dgetone('ifolders', { jmailboxid => $jid }, 'imapname,ifolderid,sep,label');
     unless ($data and $old) {
       $notchanged{$jid} = { type => 'notFound' };
       next;
+    }
+    # The stored name comes back as UTF-8 bytes. Encoded to modified UTF-7 as
+    # they were, "Büro" became "B&AMMAvA-ro", not its folder "B&APw-ro", so an
+    # update that did not rename it at all (isSubscribed, sortOrder) RENAMEd
+    # it to mojibake. Strictly: bytes that are not UTF-8 are kept as they are.
+    if (defined $data->{name} && !utf8::is_utf8($data->{name})) {
+      my $name = eval { Encode::decode('UTF-8', $data->{name}, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+      $data->{name} = $name if defined $name;
     }
 
     my %immutable = (
@@ -4838,7 +4876,7 @@ sub update_mailboxes {
         # already rejected
       }
       elsif ($parent) {
-        $namemap{$old->{imapname}} = [$parent->{imapname} . $parent->{sep} . $encname, $jid, $old->{ifolderid}];
+        $namemap{$old->{imapname}} = [$parent->{imapname} . $parent->{sep} . $encname, $jid, $old];
       }
       else {
         $bad{parentId} = 1;
@@ -4847,7 +4885,7 @@ sub update_mailboxes {
     else {
       my $prefix = $Self->dgetfield('iserver', {}, 'imapPrefix');
       $prefix = '' unless $prefix;
-      $namemap{$old->{imapname}} = [$prefix . $encname, $jid, $old->{ifolderid}];
+      $namemap{$old->{imapname}} = [$prefix . $encname, $jid, $old];
     }
 
     if (%bad) {
@@ -4858,35 +4896,65 @@ sub update_mailboxes {
     }
   }
 
+  # Which folders are subscribed, by IMAP name, for the renames below
+  my %subscribed;
+  if (grep { $_ ne $namemap{$_}[0] } keys %namemap) {
+    my %on = map { $_->{jmailboxid} => $_->{isSubscribed} }
+             @{$Self->dget('jmailboxes', { active => 1 }, 'jmailboxid,isSubscribed')};
+    $subscribed{$_->{imapname}} = 1
+      for grep { $_->{jmailboxid} && $on{$_->{jmailboxid}} } @{$Self->dget('ifolders', {}, 'imapname,jmailboxid')};
+  }
+
   $Self->commit();
 
   my %toupdate;
+  my %finalname;
   foreach my $oldname (sort keys %namemap) {
-    my ($imapname, $jid, $ifolderid) = @{$namemap{$oldname}};
+    my ($imapname, $jid, $old) = @{$namemap{$oldname}};
     next if $notchanged{$jid};
 
     if ($imapname eq $oldname) {
       # no change, yay
       $changed{$jid} = undef;
+      $finalname{$jid} = $oldname;
       next;
     }
 
     my $res = $Self->backend_cmd('rename_mailbox', $oldname, $imapname);
     if ($res->[1] eq 'ok') {
       $changed{$jid} = undef;
-      $toupdate{$jid} = [$imapname, $ifolderid];
+      $toupdate{$jid} = [$imapname, $old];
+      $finalname{$jid} = $imapname;
+      # RENAME takes the children along, but a subscription is to a name and
+      # a server need not move it (RFC 3501 S6.3.6), so move those of the
+      # whole subtree.
+      my $sep = $old->{sep} // '';
+      for my $name (sort keys %subscribed) {
+        next unless $name eq $oldname or (length $sep and index($name, $oldname . $sep) == 0);
+        $Self->_imap_subscribe($imapname . substr($name, length $oldname), 1);
+        $Self->_imap_subscribe($name, 0);
+      }
     }
     else {
       $notchanged{$jid} = {type => 'serverFail', description => $res->[2]};
     }
   }
 
+  # isSubscribed is the folder's subscription on the server
+  for my $jid (sort keys %changed) {
+    next unless exists $update->{$jid}{isSubscribed};
+    $Self->_imap_subscribe($finalname{$jid}, $update->{$jid}{isSubscribed});
+  }
+
   if (keys %changed) {
     $Self->begin();
     foreach my $jid (keys %changed) {
       if ($toupdate{$jid}) {
-        my ($imapname, $ifolderid) = @{$toupdate{$jid}};
-        $Self->dmaybeupdate('ifolders', {imapname => $imapname}, {ifolderid => $ifolderid});
+        my ($imapname, $old) = @{$toupdate{$jid}};
+        my %set = (imapname => $imapname);
+        # a special-use label ('\\Sent') belongs to the folder, not its name
+        $set{label} = $Self->_imap_label($imapname, $old->{sep}) unless ($old->{label} // '') =~ /^\\/;
+        $Self->dmaybeupdate('ifolders', \%set, {ifolderid => $old->{ifolderid}});
       }
       my $change = $update->{$jid};
       my %changes;
@@ -4966,6 +5034,9 @@ sub destroy_mailboxes {
     if ($res->[1] eq 'ok') {
       push @destroyed, $jid;
       $toremove{$jid} = $ifolderid;
+      # a server keeps a subscription whose folder is gone (RFC 3501 S6.3.6),
+      # and LSUB clients go on showing it
+      $Self->_imap_subscribe($oldname, 0);
     }
     else {
       $notdestroyed{$jid} = {type => 'serverFail', description => $res->[2]};

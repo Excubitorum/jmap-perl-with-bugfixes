@@ -1370,6 +1370,25 @@ sub create_mailbox {
   return ['create', 'ok', $data->{$imapname}];
 }
 
+# SUBSCRIBE, or UNSUBSCRIBE when $on is false. A Mailbox's isSubscribed is
+# the folder's IMAP subscription: clients that list folders by LSUB or
+# LIST (SUBSCRIBED) -- Thunderbird and Outlook by default, SOGo with
+# "subscribed folders only" -- never show a folder that is not subscribed.
+sub subscribe_mailbox {
+  my $Self = shift;
+  my $imapname = shift;
+  my $on = shift;
+
+  my $imap = $Self->connect_imap();
+  my $cmd = $on ? 'subscribe' : 'unsubscribe';
+
+  return [$cmd, 'ok'] if $imap->$cmd($imapname);
+
+  my $err = $imap->get_last_error() // '';
+  return [$cmd, $1, $2] if $err =~ m/Response was : (\w+) - (.*)/;
+  return [$cmd, 'no', $err];
+}
+
 sub rename_mailbox {
   my $Self = shift;
   my $oldname = shift;
