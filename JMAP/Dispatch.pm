@@ -60,6 +60,8 @@ my %METHOD_CAPABILITIES;
     # RFC 9670
     'urn:ietf:params:jmap:principals' => [qw(
       Principal/get Principal/changes Principal/query Principal/queryChanges Principal/set
+      ShareNotification/get ShareNotification/changes ShareNotification/set
+      ShareNotification/query ShareNotification/queryChanges
     )],
     # draft-ietf-jmap-calendars §1.5.2
     'urn:ietf:params:jmap:principals:availability' => [qw(Principal/getAvailability)],

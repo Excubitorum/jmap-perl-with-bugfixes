@@ -907,6 +907,7 @@ require JMAP::API::FileNode;
 require JMAP::API::MDN;
 require JMAP::API::Quota;
 require JMAP::API::Principal;
+require JMAP::API::ShareNotification;
 require JMAP::API::Blob;
 
 # The properties a Calendar or AddressBook create ($current undef) or update
