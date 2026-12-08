@@ -74,7 +74,9 @@ sub disconnect {
 # --- Hook methods (subclasses override as needed) ---
 
 sub _imap_class { 'Mail::IMAPTalk' }
-sub _imap_ssl   { 1 }
+# How the IMAP connection is encrypted, as imapSSL stores it: 1 plain,
+# 2 SSL (imaps), 3 STARTTLS
+sub _imap_security { 2 }
 sub _imap_auth  { my $Self = shift; (Password => $Self->{auth}{password}) }
 sub _imap_extra { () }
 
@@ -112,25 +114,26 @@ sub connect_imap {
     delete $Self->{imap};
   }
 
-  my $usessl = $Self->_imap_ssl();
+  my $security = $Self->_imap_security();
   my %extra = $Self->_imap_extra();
   my @ssl = map { $_ => $extra{$_} } grep { /^SSL_/ } keys %extra;
   # The port the socket below uses: a stored port may be empty
-  my $where = ($Self->{auth}{imapHost} // '?') . ':'
-            . ($Self->{auth}{imapPort} || ($usessl ? 993 : 143));
-  warn "IMAP: connecting to $where (ssl=" . ($usessl ? 1 : 0) . ") as "
+  my $port = $Self->{auth}{imapPort} || ($security == 2 ? 993 : 143);
+  my $where = ($Self->{auth}{imapHost} // '?') . ":$port";
+  warn "IMAP: connecting to $where (ssl=$security) as "
      . ($Self->{auth}{username} // '?') . "\n" if $ENV{JMAP_DEBUG};
   for (1..3) {
     # Our own socket, because Server => would have IMAPTalk open one that we
-    # could only put a timeout on after the greeting and login are over
-    my $socket = JMAP::Sync::IMAPSocket::connect_to($usessl, $IMAP_TIMEOUT,
+    # could only put a timeout on after the greeting and login are over, and
+    # that could not do STARTTLS
+    my ($socket, $greeting) = JMAP::Sync::IMAPSocket::connect_imap($security, $IMAP_TIMEOUT,
       PeerHost => $Self->{auth}{imapHost},
-      PeerPort => $Self->{auth}{imapPort} || ($usessl ? 993 : 143),
+      PeerPort => $port,
       @ssl,
     ) or next;
     $Self->{imap} = $Self->_imap_class()->new(
       Socket         => $socket,
-      ExpectGreeting => 1,
+      ExpectGreeting => $greeting,
       Username       => $Self->{auth}{username},
       $Self->_imap_auth(),
       UseBlocking    => 1,

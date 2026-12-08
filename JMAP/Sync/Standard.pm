@@ -12,10 +12,8 @@ use Sys::Hostname;
 
 sub _imap_class { 'Mail::IMAPTalk' }
 
-sub _imap_ssl {
-  my $Self = shift;
-  ($Self->{auth}{imapSSL} || 1) - 1;  # Internal: 1=plain, 2=SSL; IMAPTalk: 0=plain, 1=SSL
-}
+# The account's imapSSL (1 plain, 2 SSL, 3 STARTTLS); none stored is plain
+sub _imap_security { $_[0]{auth}{imapSSL} || 1 }
 
 sub _imap_extra {
   $ENV{IGNORE_INVALID_CERT}

@@ -380,6 +380,21 @@ sub _dav_sync_safely {
   }
 }
 
+# The IMAP server of an account being signed up or edited, reached the way
+# its sync will reach it (JMAP::Sync::Standard): imapSSL 1 plain, 2 SSL,
+# 3 STARTTLS, certificates checked unless IGNORE_INVALID_CERT.  A
+# Mail::IMAPTalk that has read the greeting and not logged in, or undef with
+# the reason in $@.  Runs in a worker: it blocks.
+sub _probe_imap {
+  my ($host, $port, $security) = @_;
+  require JMAP::Sync::IMAPSocket;
+  return JMAP::Sync::IMAPSocket::probe($security,
+    PeerHost => $host,
+    PeerPort => $port,
+    ($ENV{IGNORE_INVALID_CERT} ? (SSL_verify_mode => 0) : ()),
+  );
+}
+
 sub run_backend_worker {
   my ($sock, $name) = @_;
 
@@ -598,15 +613,11 @@ sub run_backend_worker {
       # Test IMAP login
       warn "SIGNUP: testing IMAP login for $detail->{username} at "
          . "$detail->{imapHost}:$detail->{imapPort} (ssl=$detail->{imapSSL})\n";
-      my $imap = Mail::IMAPTalk->new(
-        Server => $detail->{imapHost},
-        Port => $detail->{imapPort},
-        UseSSL => ($detail->{imapSSL} > 1),
-        UseBlocking => ($detail->{imapSSL} > 1),
-      );
+      my $imap = _probe_imap($detail->{imapHost}, $detail->{imapPort}, $detail->{imapSSL});
       unless ($imap) {
-        warn "SIGNUP: cannot connect to IMAP server $detail->{imapHost}:$detail->{imapPort}\n";
-        die "Cannot connect to IMAP server $detail->{imapHost}:$detail->{imapPort}\n";
+        my $why = $@ || 'unknown error';
+        warn "SIGNUP: cannot connect to IMAP server $detail->{imapHost}:$detail->{imapPort}: $why\n";
+        die "Cannot connect to IMAP server $detail->{imapHost}:$detail->{imapPort}: $why\n";
       }
 
       my $ok = $imap->login($detail->{username}, $detail->{password});
@@ -1046,17 +1057,12 @@ sub run_backend_worker {
         # __accounts__ keeps it: the parent passes it on
         return ['update_settings', { cred_fingerprint => $fp }];
       }
-      require Mail::IMAPTalk;
       my $host = $args->{imapHost} or die "imapHost required\n";
-      my $port = $args->{imapPort} || 993;
       my $ssl  = $args->{imapSSL} // 2;
-      my $imap = Mail::IMAPTalk->new(
-        Server      => $host,
-        Port        => $port,
-        UseSSL      => ($ssl > 1),
-        UseBlocking => ($ssl > 1),
-      );
-      die "Cannot connect to IMAP server $host:$port\n" unless $imap;
+      # The port the sync will use (JMAP::Sync::Common::connect_imap)
+      my $port = $args->{imapPort} || ($ssl == 2 ? 993 : 143);
+      my $imap = _probe_imap($host, $port, $ssl)
+        or die "Cannot connect to IMAP server $host:$port: " . ($@ || 'unknown error') . "\n";
       my $ok = $imap->login($args->{username}, $args->{password});
       die "Login failed for $args->{username}\n" unless $ok;
       $imap->logout();
