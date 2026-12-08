@@ -348,6 +348,29 @@ sub _folder_role {
   return ($role, 1);
 }
 
+# A folder's place below the personal namespace: the decoded name of each
+# level, and the IMAP name of the folder above it (undef at the top). Only the
+# prefix the server gave in NAMESPACE comes off. With "INBOX." (Courier, Cyrus
+# without altnamespace) every folder is below INBOX, so "INBOX.Work" is at the
+# top; with none (Dovecot, so mailcow; Cyrus with altnamespace) "INBOX/Work" is
+# a folder in the inbox, and every other client shows it there. Taking INBOX
+# off whatever the prefix moved such folders to the top, beside the inbox.
+sub _folder_path {
+  my ($prefix, $sep, $imapname) = @_;
+  $prefix //= '';
+  $sep //= '';
+  my $rest = $imapname;
+  if (length $prefix and length $imapname > length $prefix and index($imapname, $prefix) == 0) {
+    $rest = substr($imapname, length $prefix);
+    $rest = substr($rest, length $sep) if length $sep and index($rest, $sep) == 0;
+  }
+  my @bits = map { my $b = decode('IMAP-UTF-7', $_); $b =~ s/\^/$sep/g if length $sep; $b }
+             length $sep ? split(/\Q$sep\E/, $rest) : ($rest);
+  shift @bits if @bits and $bits[0] eq '[Gmail]'; # we special case this GMail magic
+  my $parent = @bits > 1 ? substr($imapname, 0, rindex($imapname, $sep)) : undef;
+  return (\@bits, $parent);
+}
+
 # synchronise from the imap folder cache to the jmap mailbox listing
 # call in transaction
 sub sync_jmailboxes {
@@ -355,6 +378,7 @@ sub sync_jmailboxes {
   $Self->begin();
   my $ifolders = $Self->dget('ifolders');
   my $jmailboxes = $Self->dget('jmailboxes');
+  my $prefix = $Self->dgetfield('iserver', {}, 'imapPrefix') // '';
 
   my %jbyid;
   my %roletoid;
@@ -363,6 +387,36 @@ sub sync_jmailboxes {
     $jbyid{$mailbox->{jmailboxid}} = $mailbox;
     $roletoid{$mailbox->{role}} = $mailbox->{jmailboxid} if $mailbox->{role};
     $byname{$mailbox->{parentId} // ''}{$mailbox->{name}} = $mailbox->{jmailboxid};
+  }
+
+  # Each folder's place, and the mailbox each folder already has, by IMAP
+  # name: a folder's mailbox goes in the mailbox of the folder above it.
+  my %path = map { $_->{ifolderid} => [_folder_path($prefix, $_->{sep}, $_->{imapname})] } @$ifolders;
+  my %boxof = map { $_->{imapname} => $_->{jmailboxid} }
+              grep { $_->{jmailboxid} && $jbyid{$_->{jmailboxid}} } @$ifolders;
+
+  # A mailbox several folders claim goes to one of them. While INBOX's
+  # children were put at the top, "INBOX/Work" and a "Work" beside the inbox
+  # got one mailbox between them, holding the mail of both. The folder at the
+  # mailbox's own place keeps it; the others get mailboxes of their own below.
+  # Not for a role: two folders the server marks \Sent are one on purpose.
+  my %evicted;
+  my %claims;
+  push @{$claims{$_->{jmailboxid}}}, $_
+    for grep { $_->{jmailboxid} && $jbyid{$_->{jmailboxid}} && lc $_->{label} ne "\\allmail" } @$ifolders;
+  for my $jid (sort keys %claims) {
+    my @c = sort { $a->{ifolderid} <=> $b->{ifolderid} } @{$claims{$jid}};
+    next if @c < 2 or $jbyid{$jid}{role};
+    my $at = sub {
+      my $p = $path{$_[0]{ifolderid}}[1];
+      return defined $p ? ($boxof{$p} // "\0") : '';
+    };
+    my ($keep) = grep { $at->($_) eq ($jbyid{$jid}{parentId} // '') } @c;
+    $keep //= $c[0];
+    for my $f (grep { $_->{ifolderid} != $keep->{ifolderid} } @c) {
+      $evicted{$f->{ifolderid}} = 1;
+      delete $boxof{$f->{imapname}};
+    }
   }
 
   # How many folders claim each role: "Sent" and "Sent Items" both map to
@@ -412,11 +466,8 @@ sub sync_jmailboxes {
   foreach my $folder (@$ifolders) {
     next if lc $folder->{label} eq "\\allmail"; # we don't show this folder
     my $fname = $folder->{imapname};
-    # check for roles first
-    my $sep = $folder->{sep};
-    my @bits = map { my $b = decode('IMAP-UTF-7', $_); $b =~ s/\^/$sep/g; $b } split "[\Q$sep\E]", $fname;
-    shift @bits if ($bits[0] eq 'INBOX' and $bits[1]); # really we should be stripping the actual prefix, if any
-    shift @bits if $bits[0] eq '[Gmail]'; # we special case this GMail magic
+    my ($bits, $parentname) = @{$path{$folder->{ifolderid}}};
+    my @bits = @$bits;
     next unless @bits; # also skip the magic '[Gmail]' top-level
     # (only the folder chosen above still has a role it guessed by name)
     my ($role, $byname) = @{ $folderrole{$folder->{ifolderid}} || [] };
@@ -429,10 +480,26 @@ sub sync_jmailboxes {
 
     # If this ifolder already has a jmailboxid (e.g. from create_mailboxes),
     # and that jmailbox exists, use it directly instead of name-walking.
-    if ($folder->{jmailboxid} && $jbyid{$folder->{jmailboxid}}) {
+    if ($folder->{jmailboxid} && $jbyid{$folder->{jmailboxid}} && !$evicted{$folder->{ifolderid}}) {
       $id = $folder->{jmailboxid};
       $name = $jbyid{$id}{name};
       $parentId = $jbyid{$id}{parentId};
+      # A folder below another one is in that one's mailbox: one that was put
+      # at the top for being below INBOX moves into the inbox. Never upwards:
+      # with the prefix "INBOX.", a mailbox made in the inbox here is
+      # "INBOX.Work", which is at the top for IMAP.
+      my $want = defined $parentname ? $boxof{$parentname} : undef;
+      if ($want and $want ne ($parentId // '')) {
+        my %up;
+        for (my $p = $want; $p && !$up{$p}++; $p = $jbyid{$p} && $jbyid{$p}{parentId}) {}
+        unless ($up{$id}) {   # not into itself, nor its own children
+          delete $byname{$parentId // ''}{$name} if ($byname{$parentId // ''}{$name} // '') eq $id;
+          $parentId = $want;
+          $byname{$parentId}{$name} //= $id;
+          $jbyid{$id}{parentId} = $parentId;
+          $Self->dmaybedirty('jmailboxes', {parentId => $parentId}, {jmailboxid => $id}, 'jnoncountsmodseq');
+        }
+      }
       # mark intermediates as seen
       my $pid = $parentId;
       while ($pid) {
@@ -441,6 +508,12 @@ sub sync_jmailboxes {
       }
     }
     else {
+      # from the mailbox of the folder above, when it has one: the inbox's
+      # mailbox is not necessarily called "INBOX"
+      if (defined $parentname and $boxof{$parentname}) {
+        $id = $boxof{$parentname};
+        @bits = ($bits[-1]);
+      }
       while (my $item = shift @bits) {
         $seen{$id//''} = 1 if $id;
         $name = $item;
@@ -462,6 +535,9 @@ sub sync_jmailboxes {
         }
       }
     }
+    # a folder that shared a mailbox gets one of its own, never that one back
+    my $evicted = $evicted{$folder->{ifolderid}};
+    undef $id if $evicted and $id and $id eq $folder->{jmailboxid};
     next unless $name;
     # Parse MYRIGHTS (RFC 4314) rights string to set per-mailbox permissions.
     # Fall back to all-permitted if no rights were fetched (non-ACL servers).
@@ -517,7 +593,9 @@ sub sync_jmailboxes {
         $Self->dmaybedirty('jmailboxes', {active => 1, %details}, {jmailboxid => $id}, 'jnoncountsmodseq');
       }
       else {
-        $id = $folder->{uniqueid} || new_uuid_string();
+        my $uniqueid = $folder->{uniqueid};
+        undef $uniqueid if $evicted and $uniqueid and $jbyid{$uniqueid};
+        $id = $uniqueid || new_uuid_string();
         $Self->dmake('jmailboxes', {role => $role, jmailboxid => $id, %details}, 'jnoncountsmodseq');
         $byname{$parentId//''}{$name} = $id;
         $roletoid{$role} = $id if $role;
@@ -525,6 +603,11 @@ sub sync_jmailboxes {
     }
     $seen{$id//''} = 1;
     $Self->dmaybeupdate('ifolders', {jmailboxid => $id}, {ifolderid => $folder->{ifolderid}});
+    $boxof{$fname} = $id;
+    # its mail was shown in the mailbox it shared: file it in its own
+    if ($evicted) {
+      $Self->mark_sync($_) for @{ $Self->dgetcol('imessages', { ifolderid => $folder->{ifolderid} }, 'msgid') };
+    }
   }
 
   $seen{ $Self->_gmail_archive(\%roletoid, \%jbyid) } = 1 if $Self->{is_gmail};
